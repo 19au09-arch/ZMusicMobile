@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="file" path="zmusic_library_vault_v3.json" />
+    <include domain="file" path="liked_custom_order_v1.json" />
+    <include domain="file" path="tg_audio_map_v1.json" />
+</full-backup-content>

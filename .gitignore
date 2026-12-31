@@ -1,0 +1,21 @@
+# Signing & secrets
+*.jks
+*.keystore
+*.p12
+keystore.properties
+local.properties
+
+# Gradle & IDE build artifacts
+.gradle/
+.kotlin/
+build/
+app/build/
+.idea/
+
+# Generated bundles & local snapshots
+repomix-output.xml
+*.apk
+*.aab
+
+# Local AI agent instructions
+GEMINI.md

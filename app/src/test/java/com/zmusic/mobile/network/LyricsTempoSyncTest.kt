@@ -1,0 +1,70 @@
+package com.zmusic.mobile.network
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LyricsTempoSyncTest {
+
+    @Test
+    fun cleanTitleStripsHardstyleUltraSlowLatinAndCyrillic() {
+        assertEquals(
+            "Say My Name",
+            YandexMusicApi.cleanTitleForLyricsSearch("Say My Name Hardstyle Ultra Slow")
+        )
+        assertEquals(
+            "Сей май нейм",
+            YandexMusicApi.cleanTitleForLyricsSearch("Сей май нейм хардстайл ультра слоу")
+        )
+        // Does not erase real song titles starting with "Slow"
+        assertEquals(
+            "Slow Dancing in the Dark",
+            YandexMusicApi.cleanTitleForLyricsSearch("Slow Dancing in the Dark")
+        )
+    }
+
+    @Test
+    fun detectsUltraSlowHardstyleProfile() {
+        val profile = YandexMusicApi.detectLyricsTempoProfile("Say My Name Hardstyle Ultra Slow")
+        assertEquals(YandexMusicApi.LyricsTempoKind.ULTRA_SLOW, profile.kind)
+        assertTrue(profile.hasClubIntro)
+    }
+
+    @Test
+    fun cutUltraSlowRemixNeverSpeedsUpLyrics() {
+        val profile = YandexMusicApi.detectLyricsTempoProfile("Say My Name Hardstyle Ultra Slow")
+        // Original 245s, cut hardstyle ultra-slow edit 160s -> rawRatio = 1.53 (previously rushed lyrics 1.53x!)
+        val ratio = YandexMusicApi.computeSafeLrcSpeedRatio(
+            profile = profile,
+            candDurSec = 245.0,
+            trackDurSec = 160.0
+        )
+        assertEquals(0.70, ratio, 0.001)
+    }
+
+    @Test
+    fun fullLengthUltraSlowScalesBelowOldFloor() {
+        val profile = YandexMusicApi.detectLyricsTempoProfile("Say My Name (Ultra Slowed)")
+        // Original 160s, full ultra-slow 310s -> ratio = 0.516
+        val ratio = YandexMusicApi.computeSafeLrcSpeedRatio(
+            profile = profile,
+            candDurSec = 160.0,
+            trackDurSec = 310.0
+        )
+        assertEquals(160.0 / 310.0, ratio, 0.001)
+
+        val rescaled = YandexMusicApi.rescaleLrcTimestamps("[01:00.00] Say my name", ratio)
+        assertTrue("Expected timestamp around 01:56, got: $rescaled", rescaled.startsWith("[01:56."))
+    }
+
+    @Test
+    fun nonSlowedHardstyleCutRemixKeepsOriginalTempo() {
+        val profile = YandexMusicApi.detectLyricsTempoProfile("Say My Name (Hardstyle Remix)")
+        val ratio = YandexMusicApi.computeSafeLrcSpeedRatio(
+            profile = profile,
+            candDurSec = 240.0,
+            trackDurSec = 155.0
+        )
+        assertEquals(1.0, ratio, 0.001)
+    }
+}

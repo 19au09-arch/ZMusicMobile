@@ -1,0 +1,946 @@
+package com.zmusic.mobile.player
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import com.zmusic.mobile.model.LyricLine
+import com.zmusic.mobile.model.MusicSource
+import com.zmusic.mobile.model.StreamQuality
+import com.zmusic.mobile.model.TrackItem
+import com.zmusic.mobile.network.MusicSourceRouter
+import com.zmusic.mobile.network.YandexMusicApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.nio.ByteOrder
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Автоматическое выравнивание текста песен (LRC и plain-text) напрямую по реальному аудиопотоку трека:
+ * 1) Потоковое декодирование через MediaExtractor/MediaCodec в лёгкую огибающую 10 Гц (0 больших PCM-массивов);
+ * 2) Подавление жёстких kick/bass-транзиентов (Hardstyle / Phonk) и широких стерео-синтов (Mid/Side focus);
+ * 3) Совместный монотонным ДП-поиск реального темпа вокала (α), длины вступления и инструментальных пауз/дропов;
+ * 4) Автоматическая вставка маркеров «♪» во время длинных проигрышей и дропов без вокала.
+ */
+object AudioWaveformLyricsAligner {
+
+    const val WAVEFORM_ALIGNED_TAG = "[re:zmusic-waveform-v1]"
+    const val RESCALED_LRC_TAG = "[re:zmusic-rescaled]"
+    const val PLAIN_AUTOSYNC_TAG = "[re:zmusic-plain-autosync]"
+
+    internal class AudioVocalProfile(
+        val vocalProb: FloatArray,
+        val frameSec: Float,
+        val durationSec: Float,
+        val dynamicContrast: Float
+    )
+
+    private class SimpleBiquad(
+        private val b0: Float,
+        private val b1: Float,
+        private val b2: Float,
+        private val a1: Float,
+        private val a2: Float
+    ) {
+        private var z1 = 0f
+        private var z2 = 0f
+
+        fun process(x: Float): Float {
+            val y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            return y
+        }
+
+        companion object {
+            fun highPass(sr: Float, freqHz: Float, q: Float = 0.7071f): SimpleBiquad {
+                val w0 = 2.0 * PI * freqHz / sr
+                val cs = cos(w0)
+                val sn = sin(w0)
+                val alpha = sn / (2.0 * q)
+                val a0 = 1.0 + alpha
+                return SimpleBiquad(
+                    b0 = (((1.0 + cs) * 0.5) / a0).toFloat(),
+                    b1 = (-(1.0 + cs) / a0).toFloat(),
+                    b2 = (((1.0 + cs) * 0.5) / a0).toFloat(),
+                    a1 = ((-2.0 * cs) / a0).toFloat(),
+                    a2 = ((1.0 - alpha) / a0).toFloat()
+                )
+            }
+
+            fun lowPass(sr: Float, freqHz: Float, q: Float = 0.7071f): SimpleBiquad {
+                val w0 = 2.0 * PI * freqHz / sr
+                val cs = cos(w0)
+                val sn = sin(w0)
+                val alpha = sn / (2.0 * q)
+                val a0 = 1.0 + alpha
+                return SimpleBiquad(
+                    b0 = (((1.0 - cs) * 0.5) / a0).toFloat(),
+                    b1 = ((1.0 - cs) / a0).toFloat(),
+                    b2 = (((1.0 - cs) * 0.5) / a0).toFloat(),
+                    a1 = ((-2.0 * cs) / a0).toFloat(),
+                    a2 = ((1.0 - alpha) / a0).toFloat()
+                )
+            }
+
+            fun peakingEq(sr: Float, freqHz: Float, gainDb: Float, q: Float = 1.0f): SimpleBiquad {
+                val aAmp = Math.pow(10.0, gainDb / 40.0)
+                val w0 = 2.0 * PI * freqHz / sr
+                val cs = cos(w0)
+                val sn = sin(w0)
+                val alpha = sn / (2.0 * q)
+                val a0 = 1.0 + alpha / aAmp
+                return SimpleBiquad(
+                    b0 = ((1.0 + alpha * aAmp) / a0).toFloat(),
+                    b1 = ((-2.0 * cs) / a0).toFloat(),
+                    b2 = ((1.0 - alpha * aAmp) / a0).toFloat(),
+                    a1 = ((-2.0 * cs) / a0).toFloat(),
+                    a2 = ((1.0 - alpha / aAmp) / a0).toFloat()
+                )
+            }
+        }
+    }
+
+    private class Stanza(
+        val firstVocalIdx: Int,
+        val lastVocalIdx: Int,
+        val origStartSec: Float,
+        val origSpanSec: Float,
+        val origGapBeforeSec: Float
+    )
+
+    private class VocalIsland(
+        val startSec: Float,
+        val endSec: Float
+    ) {
+        val durationSec: Float get() = (endSec - startSec).coerceAtLeast(0.1f)
+    }
+
+    fun shouldAutoAlign(track: TrackItem, rawLyrics: String): Boolean {
+        if (track.isDemo || rawLyrics.isBlank()) return false
+        if (rawLyrics.contains(WAVEFORM_ALIGNED_TAG, ignoreCase = true)) return false
+        val low = rawLyrics.lowercase(Locale.ROOT)
+        if (low.contains("загрузка текста") || low.contains("недоступен") || low.contains("не найден")) return false
+        if (rawLyrics.contains(PLAIN_AUTOSYNC_TAG, ignoreCase = true) ||
+            rawLyrics.contains(RESCALED_LRC_TAG, ignoreCase = true)
+        ) {
+            return true
+        }
+        val profile = YandexMusicApi.detectLyricsTempoProfile(track.title, track.artist)
+        if (profile.kind != YandexMusicApi.LyricsTempoKind.NORMAL || profile.hasClubIntro) return true
+        if (track.source != MusicSource.YANDEX) return true
+        return false
+    }
+
+    /**
+     * Чистая DSP-функция построения нормализованной вероятности вокала [0..1] на сетке 10 Гц:
+     * 1) 3-tap медианный фильтр гасит короткие удары бочки (Hardstyle/Phonk kick spikes);
+     * 2) Подавление кадров с доминирующим басом/сабом;
+     * 3) Mid/Side фильтрация гасит широкие стерео-синты и реверб-хвосты;
+     * 4) 5-tap сглаживание и адаптивная перцентильная нормализация p18..p88.
+     */
+    internal fun buildNormalizedVocalCurve(
+        midVocalRms: FloatArray,
+        sideVocalRms: FloatArray,
+        bassRms: FloatArray,
+        hasStereoSide: Boolean,
+        frameSec: Float = 0.10f
+    ): AudioVocalProfile {
+        val n = minOf(midVocalRms.size, sideVocalRms.size, bassRms.size)
+        if (n < 5) {
+            return AudioVocalProfile(FloatArray(0), frameSec, 0f, 0f)
+        }
+        val raw = FloatArray(n)
+        for (i in 0 until n) {
+            val a = midVocalRms[max(0, i - 1)]
+            val b = midVocalRms[i]
+            val c = midVocalRms[min(n - 1, i + 1)]
+            val midMed = median3(a, b, c)
+
+            val bass = bassRms[i]
+            val bassGate = if (bass > midMed * 1.65f) {
+                (midMed / (bass * 0.85f + 1e-3f)).coerceIn(0.12f, 1.0f)
+            } else {
+                1.0f
+            }
+
+            val centerWeight = if (hasStereoSide) {
+                (midMed / (midMed + 1.15f * sideVocalRms[i] + 1e-3f)).coerceIn(0.22f, 1.0f)
+            } else {
+                1.0f
+            }
+
+            raw[i] = midMed * bassGate * centerWeight
+        }
+
+        val smoothed = FloatArray(n)
+        for (i in 0 until n) {
+            val lo = max(0, i - 2)
+            val hi = min(n - 1, i + 2)
+            var sum = 0f
+            for (k in lo..hi) sum += raw[k]
+            smoothed[i] = sum / (hi - lo + 1)
+        }
+
+        val sorted = smoothed.copyOf()
+        sorted.sort()
+        val p18 = sorted[((n - 1) * 0.18f).toInt().coerceIn(0, n - 1)]
+        val p88 = sorted[((n - 1) * 0.88f).toInt().coerceIn(0, n - 1)]
+        val contrast = if (p88 > 1e-4f) ((p88 - p18) / (p88 + 1e-3f)).coerceIn(0f, 1f) else 0f
+        val span = (p88 - p18).coerceAtLeast(1e-3f)
+
+        val prob = FloatArray(n)
+        for (i in 0 until n) {
+            prob[i] = ((smoothed[i] - p18) / span).coerceIn(0f, 1f)
+        }
+        return AudioVocalProfile(
+            vocalProb = prob,
+            frameSec = frameSec,
+            durationSec = n * frameSec,
+            dynamicContrast = contrast
+        )
+    }
+
+    private fun median3(a: Float, b: Float, c: Float): Float {
+        return max(min(a, b), min(max(a, b), c))
+    }
+
+    private fun buildPrefixSum(arr: FloatArray): DoubleArray {
+        val pref = DoubleArray(arr.size + 1)
+        var acc = 0.0
+        for (i in arr.indices) {
+            acc += arr[i]
+            pref[i + 1] = acc
+        }
+        return pref
+    }
+
+    private fun meanInterval(pref: DoubleArray, frameSec: Float, startSec: Float, endSec: Float): Float {
+        val n = pref.size - 1
+        if (n <= 0 || endSec <= startSec) return 0f
+        val i0 = (startSec / frameSec).toInt().coerceIn(0, n - 1)
+        val i1 = ((endSec / frameSec).toInt() + 1).coerceIn(i0 + 1, n)
+        return ((pref[i1] - pref[i0]) / (i1 - i0)).toFloat()
+    }
+
+    private fun onsetStrength(pref: DoubleArray, frameSec: Float, startSec: Float): Float {
+        val before = meanInterval(pref, frameSec, max(0f, startSec - 0.5f), max(0.05f, startSec - 0.05f))
+        val after = meanInterval(pref, frameSec, startSec, startSec + 0.6f)
+        return (after - before).coerceIn(-1f, 1f)
+    }
+
+    private fun computeLinesVocalHitScore(
+        lines: List<LyricLine>,
+        pref: DoubleArray,
+        frameSec: Float,
+        durationSec: Float
+    ): Float {
+        val vocal = lines.filter { !it.isInstrumental && it.timeSec in 0f..(durationSec - 0.5f) }
+        if (vocal.isEmpty()) return 0f
+        var sum = 0f
+        for (i in vocal.indices) {
+            val s = vocal[i].timeSec
+            val next = if (i + 1 < vocal.size) vocal[i + 1].timeSec else s + 2.8f
+            val e = min(durationSec, s + (next - s).coerceIn(1.2f, 3.8f))
+            sum += meanInterval(pref, frameSec, s, e)
+        }
+        return sum / vocal.size
+    }
+
+    /**
+     * Совместный ДП-алгоритм подбора темпа вокала (α) и эластичных пауз/дропов между куплетами.
+     * Работает на чистых массивах без Android-зависимостей (покрыто JVM-тестами).
+     */
+    internal fun alignSyncedLyricsToProfile(
+        lines: List<LyricLine>,
+        profile: AudioVocalProfile,
+        tempoProfile: YandexMusicApi.LyricsTempoProfile
+    ): List<LyricLine>? {
+        val nFrames = profile.vocalProb.size
+        if (nFrames < 200 || profile.durationSec < 20f || profile.dynamicContrast < 0.22f) return null
+
+        val vocalIndices = ArrayList<Int>(lines.size)
+        for (i in lines.indices) {
+            if (!lines[i].isInstrumental && lines[i].text.isNotBlank() && lines[i].timeSec >= 0f) {
+                vocalIndices.add(i)
+            }
+        }
+        if (vocalIndices.size < 4) return null
+
+        val vocal = vocalIndices.map { lines[it] }
+        val estDur = FloatArray(vocal.size) { i ->
+            val nextGap = if (i + 1 < vocal.size) vocal[i + 1].timeSec - vocal[i].timeSec else 99f
+            if (nextGap in 0.4f..4.5f) {
+                nextGap.coerceIn(1.2f, 4.4f)
+            } else {
+                (1.3f + vocal[i].text.length * 0.052f).coerceIn(1.6f, 4.2f)
+            }
+        }
+
+        val stanzas = ArrayList<Stanza>()
+        var sStart = 0
+        for (i in 1 until vocal.size) {
+            val prevOrigIdx = vocalIndices[i - 1]
+            val curOrigIdx = vocalIndices[i]
+            val hadInstrumentalBetween = (prevOrigIdx + 1 until curOrigIdx).any { lines[it].isInstrumental }
+            val lineGap = vocal[i].timeSec - vocal[i - 1].timeSec
+            val curCount = i - sStart
+            val splitThreshold = max(3.3f, estDur[i - 1] * 1.75f)
+            val shouldSplit = hadInstrumentalBetween ||
+                lineGap >= splitThreshold ||
+                (curCount >= 8 && lineGap >= 2.0f) ||
+                curCount >= 10
+            if (shouldSplit) {
+                val lastIdx = i - 1
+                val startSec = vocal[sStart].timeSec
+                val spanSec = ((vocal[lastIdx].timeSec - startSec) + estDur[lastIdx]).coerceAtLeast(1.8f)
+                val gapBefore = if (stanzas.isEmpty()) {
+                    startSec
+                } else {
+                    val prev = stanzas.last()
+                    val prevEnd = vocal[prev.lastVocalIdx].timeSec + estDur[prev.lastVocalIdx]
+                    (startSec - prevEnd).coerceAtLeast(0.4f)
+                }
+                stanzas.add(Stanza(sStart, lastIdx, startSec, spanSec, gapBefore))
+                sStart = i
+            }
+        }
+        run {
+            val lastIdx = vocal.lastIndex
+            val startSec = vocal[sStart].timeSec
+            val spanSec = ((vocal[lastIdx].timeSec - startSec) + estDur[lastIdx]).coerceAtLeast(1.8f)
+            val gapBefore = if (stanzas.isEmpty()) {
+                startSec
+            } else {
+                val prev = stanzas.last()
+                val prevEnd = vocal[prev.lastVocalIdx].timeSec + estDur[prev.lastVocalIdx]
+                (startSec - prevEnd).coerceAtLeast(0.4f)
+            }
+            stanzas.add(Stanza(sStart, lastIdx, startSec, spanSec, gapBefore))
+        }
+
+        val pref = buildPrefixSum(profile.vocalProb)
+        val gridStep = 0.30f
+        val maxGrid = ((profile.durationSec / gridStep).toInt()).coerceAtLeast(2)
+        val priorAlpha = (1.0 / tempoProfile.kind.defaultSpeedRatio).toFloat().coerceIn(0.68f, 1.96f)
+        val trackDur = profile.durationSec
+        val mTotal = stanzas.size
+
+        var bestObjective = Float.NEGATIVE_INFINITY
+        var bestAlpha = priorAlpha
+        var bestStarts = FloatArray(0)
+        var bestCount = 0
+
+        val minAlpha = 0.68f
+        val maxAlpha = 1.96f
+        val stepAlpha = 0.04f
+        val numAlphas = (((maxAlpha - minAlpha) / stepAlpha).roundToInt())
+
+        for (aIdx in 0..numAlphas) {
+            val alpha = minAlpha + aIdx * stepAlpha
+            val durs = FloatArray(mTotal) { (stanzas[it].origSpanSec * alpha).coerceAtLeast(1.2f) }
+            val expGaps = FloatArray(mTotal) { stanzas[it].origGapBeforeSec * alpha }
+
+            // Сколько первых строф реально помещается в длительность трека (поддержка урезанных ремиксов)
+            var fitCount = 0
+            var minAccum = 0f
+            for (m in 0 until mTotal) {
+                val needGap = if (m == 0) 0f else max(0.15f, expGaps[m] * 0.30f)
+                if (minAccum + needGap + durs[m] <= trackDur - 0.8f) {
+                    minAccum += needGap + durs[m]
+                    fitCount++
+                } else {
+                    break
+                }
+            }
+            if (fitCount < 1) continue
+
+            val suffixMin = FloatArray(fitCount + 1)
+            for (m in fitCount - 1 downTo 0) {
+                val gapMin = if (m == fitCount - 1) 0f else max(0.15f, expGaps[m + 1] * 0.30f)
+                suffixMin[m] = durs[m] + gapMin + suffixMin[m + 1]
+            }
+
+            val dp = Array(fitCount) { FloatArray(maxGrid) { Float.NEGATIVE_INFINITY } }
+            val back = Array(fitCount) { IntArray(maxGrid) { -1 } }
+
+            // Инициализация первой строфы m = 0 (поиск истинного входа вокала после вступления)
+            val d0 = durs[0]
+            val maxS0 = min(60f, (trackDur - suffixMin[0]).coerceAtLeast(0f))
+            val maxG0 = ((maxS0 / gridStep).toInt()).coerceIn(0, maxGrid - 1)
+            for (g in 0..maxG0) {
+                val s0 = g * gridStep
+                val vMean = meanInterval(pref, profile.frameSec, s0, s0 + d0)
+                val introSilence = if (s0 >= 0.6f) (1f - meanInterval(pref, profile.frameSec, 0f, s0)) * min(s0, 28f) else 0f
+                val onset = onsetStrength(pref, profile.frameSec, s0)
+                dp[0][g] = vMean * d0 + 0.45f * introSilence + onset * 2.2f
+            }
+
+            // Переходы m - 1 -> m с эластичными паузами на инструментальных дропах
+            for (m in 1 until fitCount) {
+                val dPrev = durs[m - 1]
+                val dCur = durs[m]
+                val expGap = expGaps[m]
+                val minGap = max(0.15f, expGap * 0.30f)
+                val maxGap = max(expGap * 2.4f, expGap + 48f)
+                val remAfterCur = suffixMin[m] - dCur
+
+                val maxGCur = (((trackDur - dCur - remAfterCur).coerceAtLeast(0f) / gridStep).toInt())
+                    .coerceIn(0, maxGrid - 1)
+
+                for (gCur in 0..maxGCur) {
+                    val sCur = gCur * gridStep
+                    val minPrevS = max(0f, sCur - dPrev - maxGap)
+                    val maxPrevS = sCur - dPrev - minGap
+                    if (maxPrevS < 0f) continue
+
+                    val gPrevLo = ((minPrevS / gridStep).toInt()).coerceIn(0, maxGrid - 1)
+                    val gPrevHi = ((maxPrevS / gridStep).toInt()).coerceIn(gPrevLo, maxGrid - 1)
+
+                    var bestVal = Float.NEGATIVE_INFINITY
+                    var bestPrev = -1
+                    for (gPrev in gPrevLo..gPrevHi) {
+                        val prevScore = dp[m - 1][gPrev]
+                        if (prevScore <= -1e8f) continue
+                        val ePrev = gPrev * gridStep + dPrev
+                        val actGap = sCur - ePrev
+                        val gapVocal = meanInterval(pref, profile.frameSec, ePrev, sCur)
+                        val pauseBonus = if (actGap >= 1.5f) {
+                            (0.52f - gapVocal) * min(actGap, 26f) * 0.38f
+                        } else 0f
+                        val gapElasticPenalty = abs(actGap - expGap) * (0.045f + 0.22f * gapVocal)
+                        val cand = prevScore + pauseBonus - gapElasticPenalty
+                        if (cand > bestVal) {
+                            bestVal = cand
+                            bestPrev = gPrev
+                        }
+                    }
+
+                    if (bestPrev >= 0) {
+                        val vCur = meanInterval(pref, profile.frameSec, sCur, sCur + dCur)
+                        val onset = onsetStrength(pref, profile.frameSec, sCur)
+                        dp[m][gCur] = bestVal + vCur * dCur + onset * 0.9f
+                        back[m][gCur] = bestPrev
+                    }
+                }
+            }
+
+            // Оцениваем лучшее число строф (отбрасываем хвостовые строфы, попавшие в инструментальный аутро)
+            for (k in fitCount downTo 1) {
+                var bestEndG = -1
+                var bestEndScore = Float.NEGATIVE_INFINITY
+                for (g in 0 until maxGrid) {
+                    if (dp[k - 1][g] > bestEndScore) {
+                        bestEndScore = dp[k - 1][g]
+                        bestEndG = g
+                    }
+                }
+                if (bestEndG < 0 || bestEndScore <= -1e8f) continue
+
+                val starts = FloatArray(k)
+                var curG = bestEndG
+                var valid = true
+                for (m in k - 1 downTo 0) {
+                    starts[m] = curG * gridStep
+                    if (m > 0) {
+                        val prevG = back[m][curG]
+                        if (prevG < 0) {
+                            valid = false
+                            break
+                        }
+                        curG = prevG
+                    }
+                }
+                if (!valid) continue
+
+                // Проверяем качество попадания хвостовой строфы
+                val tailMean = meanInterval(pref, profile.frameSec, starts[k - 1], starts[k - 1] + durs[k - 1])
+                if (k > 1 && tailMean < 0.26f) continue
+
+                var totalVocalDur = 0f
+                var vocalHitSum = 0f
+                var leakSum = 0f
+                var boundaryContrastSum = 0f
+                var strongCoverage = 0
+                for (m in 0 until k) {
+                    val sM = starts[m]
+                    val dM = durs[m]
+                    val eM = sM + dM
+                    val vMean = meanInterval(pref, profile.frameSec, sM, eM)
+                    totalVocalDur += dM
+                    vocalHitSum += vMean * dM
+                    if (vMean >= 0.42f) {
+                        strongCoverage++
+                    }
+
+                    // Если α слишком маленький, реальный вокал «вытекает» сразу до/после строфы!
+                    val prevBound = if (m > 0) starts[m - 1] + durs[m - 1] else max(0f, sM - 6.0f)
+                    val nextBound = if (m + 1 < k) starts[m + 1] else min(trackDur, eM + 6.0f)
+                    val preStart = max(prevBound, sM - min(6.0f, dM * 0.65f))
+                    val postEnd = min(nextBound, eM + min(8.0f, dM * 0.85f))
+                    if (sM > preStart + 0.35f) {
+                        val preV = meanInterval(pref, profile.frameSec, preStart, sM)
+                        leakSum += preV * ((sM - preStart) / dM)
+                        boundaryContrastSum += (vMean - preV)
+                    }
+                    if (postEnd > eM + 0.35f) {
+                        val postV = meanInterval(pref, profile.frameSec, eM, postEnd)
+                        leakSum += postV * ((postEnd - eM) / dM)
+                        boundaryContrastSum += (vMean - postV)
+                    }
+                }
+                val meanVocalWeighted = vocalHitSum / totalVocalDur.coerceAtLeast(1f)
+                val meanLeak = leakSum / k
+                val meanContrast = boundaryContrastSum / (k * 2f)
+                val priorPenalty = 0.065f * abs(ln((alpha / priorAlpha).coerceIn(0.25f, 4.0f)))
+                val coverageBonus = strongCoverage * 0.025f
+                val obj = meanVocalWeighted - 0.55f * meanLeak + 0.16f * meanContrast - priorPenalty + coverageBonus
+
+                if (obj > bestObjective) {
+                    bestObjective = obj
+                    bestAlpha = alpha
+                    bestStarts = starts
+                    bestCount = k
+                }
+                break
+            }
+        }
+
+        if (bestCount == 0 || bestStarts.isEmpty()) return null
+
+        // Точная доводка старта каждой строфы на шаге 0.10 с в окне ±0.40 с
+        val refinedStarts = bestStarts.copyOf()
+        for (m in 0 until bestCount) {
+            val d = (stanzas[m].origSpanSec * bestAlpha).coerceAtLeast(1.2f)
+            val lo = max(
+                if (m == 0) 0f else refinedStarts[m - 1] + (stanzas[m - 1].origSpanSec * bestAlpha) + 0.15f,
+                bestStarts[m] - 0.40f
+            )
+            val hi = min(
+                if (m + 1 < bestCount) bestStarts[m + 1] - d - 0.15f else trackDur - d,
+                bestStarts[m] + 0.40f
+            )
+            if (hi <= lo) continue
+            var bestLocalS = refinedStarts[m].coerceIn(lo, hi)
+            var bestLocalVal = Float.NEGATIVE_INFINITY
+            var cand = lo
+            while (cand <= hi + 0.001f) {
+                val sc = meanInterval(pref, profile.frameSec, cand, cand + d) +
+                    onsetStrength(pref, profile.frameSec, cand) * 0.22f
+                if (sc > bestLocalVal) {
+                    bestLocalVal = sc
+                    bestLocalS = cand
+                }
+                cand += 0.10f
+            }
+            refinedStarts[m] = bestLocalS
+        }
+
+        val aligned = ArrayList<LyricLine>(lines.size + bestCount)
+        for (m in 0 until bestCount) {
+            val st = stanzas[m]
+            val stStart = refinedStarts[m]
+            for (vIdx in st.firstVocalIdx..st.lastVocalIdx) {
+                val line = vocal[vIdx]
+                val t = (stStart + (line.timeSec - st.origStartSec) * bestAlpha)
+                    .coerceIn(0f, (trackDur - 0.3f).coerceAtLeast(0f))
+                aligned.add(LyricLine(timeSec = t, text = line.text, isInstrumental = false))
+            }
+            if (m + 1 < bestCount) {
+                val stEnd = stStart + st.origSpanSec * bestAlpha
+                val gapToNext = refinedStarts[m + 1] - stEnd
+                if (gapToNext >= 4.8f) {
+                    aligned.add(
+                        LyricLine(
+                            timeSec = (stEnd + 0.5f).coerceAtMost(refinedStarts[m + 1] - 0.8f),
+                            text = "♪",
+                            isInstrumental = true
+                        )
+                    )
+                }
+            }
+        }
+
+        if (aligned.count { !it.isInstrumental } < 3) return null
+
+        val origHit = computeLinesVocalHitScore(lines, pref, profile.frameSec, trackDur)
+        val alignedHit = computeLinesVocalHitScore(aligned, pref, profile.frameSec, trackDur)
+        val isModified = tempoProfile.kind != YandexMusicApi.LyricsTempoKind.NORMAL || tempoProfile.hasClubIntro
+        return if (isModified || alignedHit >= origHit + 0.04f) {
+            aligned.sortedBy { it.timeSec }
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Выравнивание обычного текста без таймкодов по реальным вокальным «островам» трека
+     * с пропуском вступления, инструментальных дропов и автоматической вставкой «♪».
+     */
+    internal fun alignPlainTextToProfile(
+        plainText: String,
+        profile: AudioVocalProfile
+    ): List<LyricLine>? {
+        val n = profile.vocalProb.size
+        if (n < 150 || profile.durationSec < 20f || profile.dynamicContrast < 0.20f) return null
+
+        val rawLines = plainText.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("[") && it != "♪" && it != "♫" }
+        if (rawLines.size < 4) return null
+
+        val enterThresh = 0.38f
+        val bridgeFrames = (1.5f / profile.frameSec).roundToInt().coerceAtLeast(1)
+        val minIslandFrames = (1.6f / profile.frameSec).roundToInt().coerceAtLeast(2)
+
+        val active = BooleanArray(n) { profile.vocalProb[it] >= enterThresh }
+        // Склеиваем короткие паузы (вдохи < 1.5с) внутри одного куплета
+        var i = 0
+        while (i < n) {
+            if (!active[i]) {
+                val gapStart = i
+                while (i < n && !active[i]) i++
+                val gapLen = i - gapStart
+                if (gapStart > 0 && i < n && gapLen < bridgeFrames) {
+                    for (k in gapStart until i) active[k] = true
+                }
+            } else {
+                i++
+            }
+        }
+
+        val islands = ArrayList<VocalIsland>()
+        i = 0
+        while (i < n) {
+            if (active[i]) {
+                val start = i
+                while (i < n && active[i]) i++
+                if (i - start >= minIslandFrames) {
+                    islands.add(VocalIsland(start * profile.frameSec, i * profile.frameSec))
+                }
+            } else {
+                i++
+            }
+        }
+        if (islands.isEmpty()) return null
+
+        val totalIslandDur = islands.sumOf { it.durationSec.toDouble() }.toFloat().coerceAtLeast(1f)
+        val maxUsableLines = (totalIslandDur / 2.2f).toInt().coerceIn(4, rawLines.size)
+        val usedLines = rawLines.take(maxUsableLines)
+        val weights = FloatArray(usedLines.size) { idx ->
+            (usedLines[idx].length.coerceIn(6, 72) / 22f).coerceIn(0.55f, 2.2f)
+        }
+        val totalWeight = weights.sum().coerceAtLeast(1f)
+
+        val out = ArrayList<LyricLine>(usedLines.size + islands.size)
+        var lineCursor = 0
+        var consumedWeight = 0f
+
+        for (islandIdx in islands.indices) {
+            if (lineCursor >= usedLines.size) break
+            val isl = islands[islandIdx]
+            if (islandIdx > 0) {
+                val prevEnd = islands[islandIdx - 1].endSec
+                if (isl.startSec - prevEnd >= 4.5f) {
+                    out.add(LyricLine(timeSec = prevEnd + 0.5f, text = "♪", isInstrumental = true))
+                }
+            }
+
+            val targetCumWeight = if (islandIdx == islands.lastIndex) {
+                totalWeight
+            } else {
+                val share = (isl.durationSec / totalIslandDur) * totalWeight
+                consumedWeight + share
+            }
+
+            val islandStartCursor = lineCursor
+            var islandW = 0f
+            while (lineCursor < usedLines.size) {
+                val nextW = weights[lineCursor]
+                val keepHere = islandIdx == islands.lastIndex ||
+                    lineCursor == islandStartCursor ||
+                    (consumedWeight + islandW + nextW * 0.5f <= targetCumWeight)
+                if (!keepHere) break
+                islandW += nextW
+                lineCursor++
+            }
+            consumedWeight += islandW
+
+            var tCursor = isl.startSec
+            val secPerW = isl.durationSec / islandW.coerceAtLeast(0.5f)
+            for (li in islandStartCursor until lineCursor) {
+                out.add(LyricLine(timeSec = tCursor.coerceIn(0f, profile.durationSec - 0.3f), text = usedLines[li]))
+                tCursor += weights[li] * secPerW
+            }
+        }
+
+        return if (out.count { !it.isInstrumental } >= 3) out.sortedBy { it.timeSec } else null
+    }
+
+    internal fun formatAlignedLrc(lines: List<LyricLine>): String {
+        val sb = StringBuilder()
+        sb.append(WAVEFORM_ALIGNED_TAG).append('\n')
+        for (line in lines) {
+            val safeSec = line.timeSec.coerceAtLeast(0f)
+            val mins = (safeSec / 60f).toInt()
+            val rem = safeSec - mins * 60f
+            val secs = rem.toInt()
+            val cs = ((rem - secs) * 100f).roundToInt().coerceIn(0, 99)
+            sb.append("[%02d:%02d.%02d] %s\n".format(Locale.US, mins, secs, cs, line.text))
+        }
+        return sb.toString().trim()
+    }
+
+    suspend fun autoAlignTrackLyrics(
+        context: Context,
+        track: TrackItem,
+        rawLyrics: String,
+        parsedSnapshot: List<LyricLine>,
+        wasOriginallySynced: Boolean,
+        offlineFile: File?,
+        yandexToken: String
+    ): String? = withContext(Dispatchers.IO) {
+        if (!shouldAutoAlign(track, rawLyrics)) return@withContext null
+
+        var tempAudioFile: File? = null
+        try {
+            val profileRaw: AudioVocalProfile? = when {
+                track.source == MusicSource.LOCAL && track.sourceMeta.isNotBlank() -> {
+                    extractTrackVocalProfile(context, localUri = track.sourceMeta, audioFile = null)
+                }
+                offlineFile != null && offlineFile.exists() && offlineFile.length() > 24 * 1024L -> {
+                    extractTrackVocalProfile(context, localUri = "", audioFile = offlineFile)
+                }
+                else -> {
+                    val streamUrl = MusicSourceRouter.resolveStreamUrlWithFallback(
+                        track = track,
+                        quality = StreamQuality.ECONOMY_128,
+                        yandexToken = yandexToken,
+                        prewarm = false
+                    ) ?: return@withContext null
+                    val tmp = File(context.cacheDir, "wf_align_${System.currentTimeMillis()}.audio")
+                    tempAudioFile = tmp
+                    if (!AudioLyricsGenerator.downloadAudioForAnalysis(streamUrl, tmp)) {
+                        return@withContext null
+                    }
+                    extractTrackVocalProfile(context, localUri = "", audioFile = tmp)
+                }
+            }
+            val profile = profileRaw ?: return@withContext null
+
+            val tempoProfile = YandexMusicApi.detectLyricsTempoProfile(track.title, track.artist)
+            val alignedLines = if (wasOriginallySynced && parsedSnapshot.size >= 4) {
+                alignSyncedLyricsToProfile(parsedSnapshot, profile, tempoProfile)
+            } else {
+                val cleanPlain = rawLyrics
+                    .replace(Regex("""\[[^\]]*]"""), "")
+                    .lines()
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n")
+                alignPlainTextToProfile(cleanPlain, profile)
+            } ?: return@withContext null
+
+            formatAlignedLrc(alignedLines)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                tempAudioFile?.let { if (it.exists()) it.delete() }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private suspend fun extractTrackVocalProfile(
+        context: Context,
+        localUri: String,
+        audioFile: File?,
+        maxAnalyzeSec: Int = 340
+    ): AudioVocalProfile? {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        val targetRate = 8_000
+        val samplesPerFrame = 800 // 0.10s per frame
+        val maxFrames = maxAnalyzeSec * 10
+        val midVocalRms = FloatArray(maxFrames)
+        val sideVocalRms = FloatArray(maxFrames)
+        val bassRms = FloatArray(maxFrames)
+
+        try {
+            if (localUri.isNotBlank()) {
+                extractor.setDataSource(context, Uri.parse(localUri), null)
+            } else if (audioFile != null && audioFile.exists()) {
+                extractor.setDataSource(audioFile.absolutePath)
+            } else {
+                return null
+            }
+
+            var audioTrackIdx = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIdx = i
+                    format = fmt
+                    break
+                }
+            }
+            if (audioTrackIdx < 0 || format == null) return null
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
+            extractor.selectTrack(audioTrackIdx)
+
+            var srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8_000)
+            } else 44_100
+            var srcChannels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            } else 2
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            val bassLp = SimpleBiquad.lowPass(targetRate.toFloat(), 170f)
+            val vMidHp = SimpleBiquad.highPass(targetRate.toFloat(), 310f)
+            val vMidLp = SimpleBiquad.lowPass(targetRate.toFloat(), 3100f)
+            val vMidEq = SimpleBiquad.peakingEq(targetRate.toFloat(), 1850f, 4.5f, 1.0f)
+            val vSideHp = SimpleBiquad.highPass(targetRate.toFloat(), 310f)
+            val vSideLp = SimpleBiquad.lowPass(targetRate.toFloat(), 3100f)
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var resamplePhase = 0.0
+            var frameCount = 0
+            var frameSampleAcc = 0
+            var sumSqMid = 0.0
+            var sumSqSide = 0.0
+            var sumSqBass = 0.0
+            var sawStereoSide = false
+
+            while (!outputDone && frameCount < maxFrames) {
+                currentCoroutineContext().ensureActive()
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(8_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sz = extractor.readSampleData(inBuf, 0)
+                            if (sz < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 8_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val nf = codec.outputFormat
+                        if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            srcRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8_000)
+                        }
+                        if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            srcChannels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                            val sb = outBuf.asShortBuffer()
+                            val frames = sb.remaining() / srcChannels
+                            val step = srcRate.toDouble() / targetRate.toDouble()
+                            var fIdx = 0
+                            while (fIdx < frames && frameCount < maxFrames) {
+                                val base = fIdx * srcChannels
+                                val mid: Float
+                                val side: Float
+                                if (srcChannels >= 2) {
+                                    val l = sb.get(base).toFloat()
+                                    val r = sb.get(base + 1).toFloat()
+                                    mid = (l + r) * 0.5f
+                                    side = (l - r) * 0.5f
+                                    if (abs(side) > 40f) sawStereoSide = true
+                                } else {
+                                    mid = sb.get(base).toFloat()
+                                    side = 0f
+                                }
+                                resamplePhase += 1.0
+                                if (resamplePhase >= step) {
+                                    resamplePhase -= step
+                                    val bVal = bassLp.process(mid)
+                                    val vm = vMidEq.process(vMidLp.process(vMidHp.process(mid)))
+                                    val vs = vSideLp.process(vSideHp.process(side))
+                                    sumSqBass += (bVal * bVal).toDouble()
+                                    sumSqMid += (vm * vm).toDouble()
+                                    sumSqSide += (vs * vs).toDouble()
+                                    frameSampleAcc++
+                                    if (frameSampleAcc >= samplesPerFrame) {
+                                        val inv = 1.0 / frameSampleAcc
+                                        midVocalRms[frameCount] = sqrt(sumSqMid * inv).toFloat()
+                                        sideVocalRms[frameCount] = sqrt(sumSqSide * inv).toFloat()
+                                        bassRms[frameCount] = sqrt(sumSqBass * inv).toFloat()
+                                        frameCount++
+                                        frameSampleAcc = 0
+                                        sumSqBass = 0.0
+                                        sumSqMid = 0.0
+                                        sumSqSide = 0.0
+                                    }
+                                }
+                                fIdx++
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) outputDone = true
+                    }
+                }
+            }
+
+            if (frameCount < 100) return null
+            return buildNormalizedVocalCurve(
+                midVocalRms = midVocalRms.copyOf(frameCount),
+                sideVocalRms = sideVocalRms.copyOf(frameCount),
+                bassRms = bassRms.copyOf(frameCount),
+                hasStereoSide = sawStereoSide,
+                frameSec = 0.10f
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            try { codec?.stop() } catch (_: Throwable) {}
+            try { codec?.release() } catch (_: Throwable) {}
+            try { extractor.release() } catch (_: Throwable) {}
+        }
+    }
+}

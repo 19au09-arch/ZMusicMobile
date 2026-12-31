@@ -527,7 +527,7 @@ class ZAudioController(context: Context) {
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                     if (isPlaying) {
                         pausedByTransientFocusLoss = true
-                        pause(instant = true)
+                        pause(instant = true, fromTransientFocus = true)
                     }
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -1692,7 +1692,7 @@ class ZAudioController(context: Context) {
                                 try {
                                     ok = downloadSingleTrackInternal(tr, prefQuality)
                                     if (!ok && isActive) {
-                                        YandexMusicApi.invalidateCachedStreamUrl(tr.id)
+                                        MusicSourceRouter.invalidateCachedStreamUrl(tr.id)
                                         delay(450L)
                                         if (isActive) {
                                             ok = downloadSingleTrackInternal(tr, prefQuality, allowQualityFallback = true)
@@ -1804,6 +1804,7 @@ class ZAudioController(context: Context) {
                 OfflineDownloadHelper.isValidDownloadedAudioFile(dest)
             ) {
                 precacheOfflineCoverBestEffort(track)
+                precacheOfflineLyricsBestEffort(track)
                 return true
             }
             if (dest.exists()) try { dest.delete() } catch (_: Throwable) {}
@@ -1838,6 +1839,7 @@ class ZAudioController(context: Context) {
                 lastUrl = url
                 if (tryDownloadUrl(url, q)) {
                     precacheOfflineCoverBestEffort(track)
+                    precacheOfflineLyricsBestEffort(track)
                     tagOfflineMp3BestEffort(offlineFileFor(track.id), track)
                     return true
                 }
@@ -1848,10 +1850,23 @@ class ZAudioController(context: Context) {
         val fbUrl = MusicSourceRouter.resolveStreamUrlWithFallback(track, quality, oauthToken, forceFallback = true)
         if (!fbUrl.isNullOrBlank() && fbUrl != lastUrl && tryDownloadUrl(fbUrl, quality)) {
             precacheOfflineCoverBestEffort(track)
+            precacheOfflineLyricsBestEffort(track)
             tagOfflineMp3BestEffort(offlineFileFor(track.id), track)
             return true
         }
         return false
+    }
+
+    private suspend fun precacheOfflineLyricsBestEffort(track: TrackItem) {
+        if (track.isDemo) return
+        try {
+            kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                YandexMusicApi.prefetchLyrics(track, oauthToken)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
     }
 
     private suspend fun tagOfflineMp3BestEffort(dest: File, track: TrackItem) {
@@ -1870,7 +1885,8 @@ class ZAudioController(context: Context) {
                 }
             }
             val effective = trackOverrideStore.applyTo(track)
-            val lyrics = trackOverrideStore.get(track.id)?.customLyrics.orEmpty()
+            val lyrics = trackOverrideStore.get(track.id)?.customLyrics?.takeIf { it.isNotBlank() }
+                ?: YandexMusicApi.readCachedLyrics(track.id).orEmpty()
             Id3TagAndAudioEditor.writeId3v23ToMp3File(
                 mp3File = dest,
                 title = effective.title,
@@ -6828,9 +6844,7 @@ class ZAudioController(context: Context) {
 
             if (!preserveRetryState) {
                 recordRecentTrack(track)
-                if (knownOffline || preResolvedUrl != null) {
-                    refreshCoverAndLyrics(track)
-                }
+                refreshCoverAndLyrics(track)
             }
 
             isLoadingTrack = !knownOffline && preResolvedUrl == null
@@ -6845,7 +6859,9 @@ class ZAudioController(context: Context) {
                 if (playSessionToken != myToken) return@launch
 
                 val offlineFile = withContext(Dispatchers.IO) {
-                    offlineFileFor(track.id).takeIf { it.exists() && it.length() > 16 * 1024L }
+                    offlineFileFor(track.id).takeIf { it.exists() && it.length() > 16 * 1024L }?.also { f ->
+                        Id3TagAndAudioEditor.healCorruptedNonMpegOfflineFile(f)
+                    }
                 }
                 if (playSessionToken != myToken) return@launch
 
@@ -6915,15 +6931,6 @@ class ZAudioController(context: Context) {
                 }
                 exoPlayer.prepare()
                 exoPlayer.play()
-
-                if (!preserveRetryState && offlineFile == null && preResolvedUrl == null) {
-                    scope.launch {
-                        delay(250L)
-                        if (playSessionToken == myToken) {
-                            refreshCoverAndLyrics(track)
-                        }
-                    }
-                }
 
                 if (!preserveRetryState && isWaveActive && userProfile.isAuthorized) {
                     val stId = activeStationId
@@ -7329,15 +7336,19 @@ class ZAudioController(context: Context) {
     /**
      * Плавная пауза с настраиваемым Fade-Out (#4): UI реагирует мгновенно, а звук мягко затухает за `playPauseFadeMs`!
      */
-    fun pause(instant: Boolean = false) {
+    fun pause(instant: Boolean = false, fromTransientFocus: Boolean = false) {
         runOnMain {
             // Отменяем незавершённую загрузку трека и активный кроссфейд
             playJob?.cancel()
             errorRecoveryJob?.cancel()
             cancelActiveCrossfade(stopStandby = true)
             playSessionToken++
+            val fadeToken = playSessionToken
             isLoadingTrack = false
             volumeFadeJob?.cancel()
+            if (!fromTransientFocus) {
+                pausedByTransientFocusLoss = false
+            }
             val cur = currentTrack
             if (cur != null && !cur.isDemo) {
                 val loadedTag = exoPlayer.currentMediaItem?.localConfiguration?.tag as? String
@@ -7360,16 +7371,25 @@ class ZAudioController(context: Context) {
                 val stepDelay = max(12L, (fadeMs / steps).toLong())
                 volumeFadeJob = scope.launch {
                     for (s in 1..steps) {
+                        if (isPlaying || playSessionToken != fadeToken) return@launch
                         val frac = 1f - (s.toFloat() / steps.toFloat())
                         exoPlayer.volume = (startVol * frac).coerceAtLeast(0.01f)
                         delay(stepDelay)
                     }
-                    exoPlayer.pause()
-                    exoPlayer.volume = computeTargetPlayerVolume()
+                    if (!isPlaying && playSessionToken == fadeToken) {
+                        exoPlayer.pause()
+                        exoPlayer.volume = computeTargetPlayerVolume()
+                        if (!fromTransientFocus) {
+                            abandonAudioFocus()
+                        }
+                    }
                 }
             } else {
                 exoPlayer.pause()
                 exoPlayer.volume = computeTargetPlayerVolume()
+                if (!fromTransientFocus) {
+                    abandonAudioFocus()
+                }
             }
         }
     }
@@ -7594,12 +7614,33 @@ class ZAudioController(context: Context) {
             return
         }
 
+        val memLrc = if (track.durationMs > 15_000L) YandexMusicApi.peekMemoryCachedLyrics(track.id) else null
+        if (!memLrc.isNullOrBlank()) {
+            isSearchingLyrics = false
+            rawLyricsText = memLrc
+            parseLyricsString(memLrc)
+            launchAutoWaveformAlignmentIfNeeded(track, memLrc)
+            return
+        }
+
         rawLyricsText = "Загрузка текста песни..."
         parseLyricsString(rawLyricsText)
         isSearchingLyrics = true
         lyricsJob?.cancel()
         lyricsJob = scope.launch {
-            val fetched = YandexMusicApi.fetchLyrics(track, oauthToken)
+            var fetched = YandexMusicApi.fetchLyrics(track, oauthToken)
+            if (AudioWaveformLyricsAligner.isLyricsStatusText(fetched)) {
+                val embedded = withContext(Dispatchers.IO) {
+                    val candidateFile = offlineFileFor(track.id).takeIf { it.exists() }
+                        ?: track.sourceMeta.takeIf { track.source == MusicSource.LOCAL && (it.startsWith("/") || it.startsWith("file://")) }
+                            ?.let { File(it.removePrefix("file://")) }
+                            ?.takeIf { it.exists() }
+                    candidateFile?.let { Id3TagAndAudioEditor.readId3v2Tags(it)?.lyrics }?.trim()
+                }
+                if (!embedded.isNullOrBlank() && embedded.length >= 16) {
+                    fetched = embedded
+                }
+            }
             if (currentTrack?.id == track.id) {
                 isSearchingLyrics = false
                 rawLyricsText = fetched

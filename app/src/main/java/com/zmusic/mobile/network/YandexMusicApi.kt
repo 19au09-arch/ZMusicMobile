@@ -148,7 +148,7 @@ object YandexMusicApi {
     private var lyricsDiskDir: File? = null
 
     private val lyricsMemCache = object : LruCache<String, String>(64) {}
-    private const val LYRICS_DISK_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+    private const val LYRICS_DISK_TTL_MS = 30L * 24L * 60L * 60L * 1000L
 
     @Volatile
     private var singleHopFileInfoSupported: Boolean = true
@@ -188,6 +188,11 @@ object YandexMusicApi {
         val dir = lyricsDiskDir ?: return null
         val safe = trackId.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(96)
         return File(dir, "$safe.lrc")
+    }
+
+    fun peekMemoryCachedLyrics(trackId: String): String? {
+        if (trackId.isBlank()) return null
+        return synchronized(lyricsMemCache) { lyricsMemCache.get(trackId) }
     }
 
     fun readCachedLyrics(trackId: String): String? {

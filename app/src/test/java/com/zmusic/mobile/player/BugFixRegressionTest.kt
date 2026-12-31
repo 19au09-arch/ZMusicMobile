@@ -195,4 +195,34 @@ class BugFixRegressionTest {
         assertFalse(DpiBypass.shouldBypassHost("api.music.yandex.net"))
         assertFalse(DpiBypass.shouldBypassHost("vk.com"))
     }
+
+    @Test
+    fun computeHeadAndTailRanges_handlesSmallMediumAndLargeBundles() {
+        val chunk = 12 * 1024
+        val head = 240 * 1024
+        val tail = 192 * 1024
+
+        // Already satisfied by first chunk
+        assertTrue(BypassChunkedDataSource.computeHeadAndTailRanges(10_000L, chunk, head, tail, chunk).isEmpty())
+        assertTrue(BypassChunkedDataSource.computeHeadAndTailRanges(chunk.toLong(), chunk, head, tail, chunk).isEmpty())
+
+        // Medium bundle (<= head + tail): contiguous full coverage from firstChunkRead..total-1
+        val medTotal = 300_000L
+        val medRanges = BypassChunkedDataSource.computeHeadAndTailRanges(medTotal, chunk, head, tail, chunk)
+        assertEquals(chunk.toLong(), medRanges.first().first)
+        assertEquals(medTotal - 1L, medRanges.last().last)
+        for (i in 1 until medRanges.size) {
+            assertEquals(medRanges[i - 1].last + 1L, medRanges[i].first)
+        }
+
+        // Large 1.2 MB bundle: head slice + tail slice, skipping the middle!
+        val largeTotal = 1_200_000L
+        val largeRanges = BypassChunkedDataSource.computeHeadAndTailRanges(largeTotal, chunk, head, tail, chunk)
+        assertEquals(chunk.toLong(), largeRanges.first().first)
+        assertEquals(largeTotal - 1L, largeRanges.last().last)
+        val totalRequestedBytes = largeRanges.sumOf { it.last - it.first + 1L }
+        assertEquals((head - chunk).toLong() + tail.toLong(), totalRequestedBytes)
+        val hasGap = (1 until largeRanges.size).any { largeRanges[it].first > largeRanges[it - 1].last + 1L }
+        assertTrue("Expected skipped middle gap in $largeRanges", hasGap)
+    }
 }

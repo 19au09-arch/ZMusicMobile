@@ -613,6 +613,100 @@ class BypassChunkedDataSource(
             }
         }
 
+        internal fun computeHeadAndTailRanges(
+            totalLength: Long,
+            chunkBytes: Int = SAFE_CHUNK_BYTES,
+            headBytes: Int = 240 * 1024,
+            tailBytes: Int = 192 * 1024,
+            firstChunkRead: Int = SAFE_CHUNK_BYTES
+        ): List<LongRange> {
+            if (totalLength <= firstChunkRead.toLong() || chunkBytes <= 0) return emptyList()
+            val ranges = ArrayList<LongRange>()
+            fun appendSlice(from: Long, toInclusive: Long) {
+                if (toInclusive < from) return
+                var pos = from
+                while (pos <= toInclusive) {
+                    val end = min(pos + chunkBytes.toLong() - 1L, toInclusive)
+                    ranges.add(pos..end)
+                    pos = end + 1L
+                }
+            }
+            val startAfterFirst = firstChunkRead.toLong()
+            if (totalLength <= headBytes.toLong() + tailBytes.toLong()) {
+                appendSlice(startAfterFirst, totalLength - 1L)
+            } else {
+                val headEnd = min(headBytes.toLong(), totalLength) - 1L
+                if (headEnd >= startAfterFirst) {
+                    appendSlice(startAfterFirst, headEnd)
+                }
+                val tailStart = kotlin.math.max(headBytes.toLong(), totalLength - tailBytes.toLong())
+                if (tailStart < totalLength) {
+                    appendSlice(tailStart, totalLength - 1L)
+                }
+            }
+            return ranges
+        }
+
+        /**
+         * Быстрый ограниченный загрузчик начала и конца крупных JS-бандлов SoundCloud (anti-16KB через ByeDPI):
+         * экономит 3–5× TCP-соединений на холодном старте при извлечении `client_id`.
+         */
+        fun downloadHeadAndTailTextViaBypass(
+            url: String,
+            headBytes: Int = 240 * 1024,
+            tailBytes: Int = 192 * 1024
+        ): String? {
+            if (!url.startsWith("http")) return null
+            val ua = MusicSourceRouter.WEB_UA
+            val partFutures = ArrayList<Pair<LongRange, Future<ChunkResult>>>()
+            return try {
+                val firstFut = coverChunkPool.submit(Callable {
+                    fetchSingleRangeChunk(url, ua, 0L, SAFE_CHUNK_BYTES - 1L)
+                })
+                val firstRes = awaitChunkWithHedge(firstFut, url, ua, 0L, SAFE_CHUNK_BYTES - 1L, pool = coverChunkPool)
+                if (firstRes.code == 200 || firstRes.totalLength <= 0L) {
+                    return firstRes.bytes.takeIf { it.isNotEmpty() }?.toString(Charsets.UTF_8)
+                }
+                val totalLen = firstRes.totalLength
+                if (totalLen > 6L * 1024L * 1024L) return null
+                if (firstRes.bytes.size >= totalLen) {
+                    return firstRes.bytes.toString(Charsets.UTF_8)
+                }
+                val ranges = computeHeadAndTailRanges(
+                    totalLength = totalLen,
+                    chunkBytes = SAFE_CHUNK_BYTES,
+                    headBytes = headBytes,
+                    tailBytes = tailBytes,
+                    firstChunkRead = firstRes.bytes.size
+                )
+                for (range in ranges) {
+                    val fut = coverChunkPool.submit(Callable {
+                        fetchRangeChunkWithRetries(url, ua, range.first, range.last)
+                    })
+                    partFutures.add(range to fut)
+                }
+                val baos = ByteArrayOutputStream(min(totalLen.toInt(), headBytes + tailBytes + 64))
+                baos.write(firstRes.bytes)
+                var prevEnd = firstRes.bytes.size.toLong() - 1L
+                for ((range, fut) in partFutures) {
+                    if (range.first > prevEnd + 1L) {
+                        baos.write('\n'.code)
+                    }
+                    val res = fut.get(5_000L, TimeUnit.MILLISECONDS)
+                    if (res.bytes.isNotEmpty()) {
+                        baos.write(res.bytes)
+                    }
+                    prevEnd = range.last
+                }
+                baos.toByteArray().takeIf { it.isNotEmpty() }?.toString(Charsets.UTF_8)
+            } catch (_: Exception) {
+                for ((_, fut) in partFutures) {
+                    try { fut.cancel(true) } catch (_: Exception) {}
+                }
+                null
+            }
+        }
+
         private object DummyNoOpDataSource : BaseDataSource(false) {
             override fun open(dataSpec: DataSpec): Long = throw IOException("Not bypassed")
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int = C.RESULT_END_OF_INPUT

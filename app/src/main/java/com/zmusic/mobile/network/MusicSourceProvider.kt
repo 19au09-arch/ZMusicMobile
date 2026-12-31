@@ -15,10 +15,12 @@ import com.zmusic.mobile.model.WaveMood
 import com.zmusic.mobile.model.WaveTuningConfig
 import com.zmusic.mobile.model.splitTrackArtists
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -485,9 +487,18 @@ object MusicSourceRouter {
                         batch.map { jsUrl ->
                             async(Dispatchers.IO) {
                                 try {
-                                    val body = if (DpiBypass.isEnabled()) {
-                                        // Против 16 КБ троттлинга CloudFront/a-v2.sndcdn.com: сразу качаем JS параллельными чанками!
-                                        com.zmusic.mobile.player.BypassChunkedDataSource
+                                    if (DpiBypass.isEnabled()) {
+                                        // Сначала читаем только начало и конец крупного JS-бандла (экономит 3–5× TCP-соединений через ByeDPI)
+                                        val partial = com.zmusic.mobile.player.BypassChunkedDataSource
+                                            .downloadHeadAndTailTextViaBypass(jsUrl)
+                                            .orEmpty()
+                                        val quickHit = if (partial.isNotBlank()) {
+                                            SC_CLIENT_ID_REGEX.find(partial)?.groupValues?.getOrNull(1)
+                                        } else null
+                                        if (!quickHit.isNullOrBlank()) {
+                                            return@async quickHit
+                                        }
+                                        val fullBody = com.zmusic.mobile.player.BypassChunkedDataSource
                                             .downloadBytesViaBypass(jsUrl)
                                             ?.toString(Charsets.UTF_8)
                                             .orEmpty()
@@ -495,13 +506,15 @@ object MusicSourceRouter {
                                                 val (jc, js) = httpGet(jsUrl)
                                                 if (jc == 200) js else ""
                                             }
+                                        if (fullBody.isNotBlank()) {
+                                            SC_CLIENT_ID_REGEX.find(fullBody)?.groupValues?.getOrNull(1)
+                                        } else null
                                     } else {
                                         val (jc, js) = httpGet(jsUrl)
-                                        if (jc == 200) js else ""
+                                        if (jc == 200 && js.isNotBlank()) {
+                                            SC_CLIENT_ID_REGEX.find(js)?.groupValues?.getOrNull(1)
+                                        } else null
                                     }
-                                    if (body.isNotBlank()) {
-                                        SC_CLIENT_ID_REGEX.find(body)?.groupValues?.getOrNull(1)
-                                    } else null
                                 } catch (e: CancellationException) { throw e } catch (_: Exception) {
                                     null
                                 }
@@ -3096,23 +3109,15 @@ object MusicSourceRouter {
         val fallbackQuery = "$mainArtist ${track.title}".trim()
         if (fallbackQuery.length < 2) return@withContext null
 
-        // 2а. Если есть авторизованный Яндекс Плюс — он самый быстрый и точный источник 320 kbps MP3
-        if (yandexToken.isNotBlank() && track.source != MusicSource.YANDEX) {
-            val ymMatches = YandexMusicApi.searchAll(yandexToken, fallbackQuery, emptySet()).tracks
-            val bestYm = pickBestMatchingCandidate(track, ymMatches, minScore = 135)
-            if (bestYm != null) {
-                val ymUrl = YandexMusicApi.resolveDirectStreamUrl(yandexToken, bestYm.id, quality)
-                if (!ymUrl.isNullOrBlank()) {
-                    putCachedStreamUrl(track.id, quality, ymUrl)
-                    return@withContext ymUrl
-                }
-            }
-        }
-
-        // 2б. Параллельный поиск полного трека в YouTube Music и SoundCloud (с учётом cooldown упавших сервисов)
+        // 2. Параллельный 3-сторонний поиск: Яндекс Плюс + YouTube Music + SoundCloud стартуют одновременно!
+        //    При совпадении в Яндексе (minScore = 135) отдаём его сразу и отменяем остальные; если нет — YT/SC уже готовы (0 мс ожидания!).
+        val useYm = yandexToken.isNotBlank() && track.source != MusicSource.YANDEX
         val allowSc = (!forceFallback || track.source != MusicSource.SOUNDCLOUD) && !isSourceInCooldown(MusicSource.SOUNDCLOUD)
         val allowYt = (!forceFallback || track.source != MusicSource.YOUTUBE) && !isSourceInCooldown(MusicSource.YOUTUBE)
-        val (ytCandidates, scCandidates) = coroutineScope {
+        val (ymHitUrl, ytCandidates, scCandidates) = coroutineScope {
+            val ymJob = async(Dispatchers.IO) {
+                if (useYm) YandexMusicApi.searchAll(yandexToken, fallbackQuery, emptySet()).tracks else emptyList()
+            }
             val ytJob = async(Dispatchers.IO) {
                 if (allowYt) withTimeoutOrNull(3_800L) {
                     searchYouTubeMusic(fallbackQuery, emptySet(), limit = 5)
@@ -3124,7 +3129,23 @@ object MusicSourceRouter {
                         .filter { it.sourceMeta.isNotBlank() && !it.sourceMeta.startsWith("SNIP::") }
                 }.orEmpty() else emptyList()
             }
-            ytJob.await() to scJob.await()
+            if (useYm) {
+                val ymMatches = ymJob.await()
+                val bestYm = pickBestMatchingCandidate(track, ymMatches, minScore = 135)
+                if (bestYm != null) {
+                    val ymUrl = YandexMusicApi.resolveDirectStreamUrl(yandexToken, bestYm.id, quality)
+                    if (!ymUrl.isNullOrBlank()) {
+                        ytJob.cancel()
+                        scJob.cancel()
+                        return@coroutineScope Triple(ymUrl, emptyList(), emptyList())
+                    }
+                }
+            }
+            Triple(null, ytJob.await(), scJob.await())
+        }
+        if (!ymHitUrl.isNullOrBlank()) {
+            putCachedStreamUrl(track.id, quality, ymHitUrl)
+            return@withContext ymHitUrl
         }
 
         val scoredOpen = (ytCandidates + scCandidates).map { it to scoreFallbackCandidate(track, it) }
@@ -3134,27 +3155,58 @@ object MusicSourceRouter {
             .map { it.first }
             .take(3)
 
-        for (cand in bestOpenCandidates) {
-            val url = when (cand.source) {
-                MusicSource.YOUTUBE -> {
-                    val u = withTimeoutOrNull(7_500L) {
-                        resolveYouTubeStream(cand.sourceMeta.ifBlank { cand.id }, quality, prewarm = prewarm)
+        if (bestOpenCandidates.size >= 2 && bestOpenCandidates[0].source != bestOpenCandidates[1].source) {
+            val hedgedWinner = coroutineScope {
+                val winner = CompletableDeferred<String?>()
+                val remaining = AtomicInteger(2)
+                val firstCand = bestOpenCandidates[0]
+                val secondCand = bestOpenCandidates[1]
+                val firstDoneNull = CompletableDeferred<Unit>()
+                val firstJob = launch(Dispatchers.IO) {
+                    val u = resolveOpenFallbackCandidate(firstCand, quality, prewarm)
+                    if (!u.isNullOrBlank()) {
+                        winner.complete(u)
+                    } else {
+                        firstDoneNull.complete(Unit)
+                        if (remaining.decrementAndGet() == 0) {
+                            winner.complete(null)
+                        }
                     }
-                    recordSourceOutcome(MusicSource.YOUTUBE, !u.isNullOrBlank())
-                    u
                 }
-                MusicSource.SOUNDCLOUD -> {
-                    val u = withTimeoutOrNull(5_000L) {
-                        resolveSoundCloudStream(cand, prewarm = prewarm, allowSnippedStub = false)
+                val secondJob = launch(Dispatchers.IO) {
+                    withTimeoutOrNull(320L) { firstDoneNull.await() }
+                    if (winner.isCompleted) return@launch
+                    val u = resolveOpenFallbackCandidate(secondCand, quality, prewarm)
+                    if (!u.isNullOrBlank()) {
+                        winner.complete(u)
+                    } else if (remaining.decrementAndGet() == 0) {
+                        winner.complete(null)
                     }
-                    recordSourceOutcome(MusicSource.SOUNDCLOUD, !u.isNullOrBlank())
-                    u
                 }
-                else -> null
+                val picked = winner.await()
+                firstJob.cancel()
+                secondJob.cancel()
+                picked
             }
-            if (!url.isNullOrBlank()) {
-                putCachedStreamUrl(track.id, quality, url)
-                return@withContext url
+            if (!hedgedWinner.isNullOrBlank()) {
+                putCachedStreamUrl(track.id, quality, hedgedWinner)
+                return@withContext hedgedWinner
+            }
+            val thirdCand = bestOpenCandidates.getOrNull(2)
+            if (thirdCand != null) {
+                val thirdUrl = resolveOpenFallbackCandidate(thirdCand, quality, prewarm)
+                if (!thirdUrl.isNullOrBlank()) {
+                    putCachedStreamUrl(track.id, quality, thirdUrl)
+                    return@withContext thirdUrl
+                }
+            }
+        } else {
+            for (cand in bestOpenCandidates) {
+                val url = resolveOpenFallbackCandidate(cand, quality, prewarm)
+                if (!url.isNullOrBlank()) {
+                    putCachedStreamUrl(track.id, quality, url)
+                    return@withContext url
+                }
             }
         }
 
@@ -3167,6 +3219,28 @@ object MusicSourceRouter {
             }
         }
         null
+    }
+
+    private suspend fun resolveOpenFallbackCandidate(
+        cand: TrackItem,
+        quality: StreamQuality,
+        prewarm: Boolean
+    ): String? = when (cand.source) {
+        MusicSource.YOUTUBE -> {
+            val u = withTimeoutOrNull(7_500L) {
+                resolveYouTubeStream(cand.sourceMeta.ifBlank { cand.id }, quality, prewarm = prewarm)
+            }
+            recordSourceOutcome(MusicSource.YOUTUBE, !u.isNullOrBlank())
+            u
+        }
+        MusicSource.SOUNDCLOUD -> {
+            val u = withTimeoutOrNull(5_000L) {
+                resolveSoundCloudStream(cand, prewarm = prewarm, allowSnippedStub = false)
+            }
+            recordSourceOutcome(MusicSource.SOUNDCLOUD, !u.isNullOrBlank())
+            u
+        }
+        else -> null
     }
 
     internal fun pickBestMatchingCandidate(

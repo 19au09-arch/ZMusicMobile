@@ -3,9 +3,11 @@ package com.zmusic.mobile.player
 import com.zmusic.mobile.ui.ZGraphicsPipeline
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class Id3TagAndAudioEditorTest {
 
@@ -130,6 +132,61 @@ class Id3TagAndAudioEditorTest {
             val expected = raw.substringBefore(":").replace(regex, "_")
             val actual = ZAudioController.fastPureTrackId(raw)
             assertEquals("Mismatch for '$raw'", expected, actual)
+        }
+    }
+
+    @Test
+    fun nonMpegContainersAreProtectedFromId3PrependAndHealed() {
+        val fakeMp4 = ByteArray(128) { (it * 3).toByte() }.apply {
+            this[0] = 0x00; this[1] = 0x00; this[2] = 0x00; this[3] = 0x18
+            val ftyp = "ftypisom".toByteArray(Charsets.ISO_8859_1)
+            System.arraycopy(ftyp, 0, this, 4, ftyp.size)
+        }
+        val fakeWebm = ByteArray(128) { (it * 5).toByte() }.apply {
+            this[0] = 0x1A.toByte()
+            this[1] = 0x45.toByte()
+            this[2] = 0xDF.toByte()
+            this[3] = 0xA3.toByte()
+        }
+
+        // Bytes-level protection: must not prepend ID3 to MP4/WebM
+        assertArrayEquals(fakeMp4, Id3TagAndAudioEditor.writeId3v23ToMp3Bytes(fakeMp4, "T", "A", "Al"))
+        assertArrayEquals(fakeWebm, Id3TagAndAudioEditor.writeId3v23ToMp3Bytes(fakeWebm, "T", "A", "Al"))
+
+        val tmpDir = java.nio.file.Files.createTempDirectory("zmusic_id3_heal_").toFile()
+        try {
+            val mp4File = File(tmpDir, "yt_track.mp3").apply { writeBytes(fakeMp4) }
+            assertFalse(Id3TagAndAudioEditor.writeId3v23ToMp3File(mp4File, "T", "A", "Al"))
+            assertArrayEquals(fakeMp4, mp4File.readBytes())
+
+            val webmFile = File(tmpDir, "yt_webm.mp3").apply { writeBytes(fakeWebm) }
+            assertFalse(Id3TagAndAudioEditor.writeId3v23ToMp3File(webmFile, "T", "A", "Al"))
+            assertArrayEquals(fakeWebm, webmFile.readBytes())
+
+            // Simulate previously corrupted offline file: ID3v2.3 prepended before MP4 ftyp
+            val badTag = Id3TagAndAudioEditor.buildId3v23Tag("Broken", "Artist", "Album")
+            val corrupted = ByteArray(badTag.size + fakeMp4.size)
+            System.arraycopy(badTag, 0, corrupted, 0, badTag.size)
+            System.arraycopy(fakeMp4, 0, corrupted, badTag.size, fakeMp4.size)
+            val corruptedFile = File(tmpDir, "corrupted_mp4.mp3").apply { writeBytes(corrupted) }
+
+            assertTrue(Id3TagAndAudioEditor.healCorruptedNonMpegOfflineFile(corruptedFile))
+            assertArrayEquals(fakeMp4, corruptedFile.readBytes())
+            // Already healed -> returns false
+            assertFalse(Id3TagAndAudioEditor.healCorruptedNonMpegOfflineFile(corruptedFile))
+
+            // Legitimate MP3 with ID3v2.3 must stay untouched
+            val realMp3 = Id3TagAndAudioEditor.writeId3v23ToMp3Bytes(
+                buildSyntheticMpeg1L3Frames(4),
+                "Legit",
+                "Artist",
+                "Album"
+            )
+            val realMp3File = File(tmpDir, "legit.mp3").apply { writeBytes(realMp3) }
+            assertFalse(Id3TagAndAudioEditor.healCorruptedNonMpegOfflineFile(realMp3File))
+            assertArrayEquals(realMp3, realMp3File.readBytes())
+        } finally {
+            tmpDir.deleteRecursively()
         }
     }
 }

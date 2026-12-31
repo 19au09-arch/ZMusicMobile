@@ -326,6 +326,96 @@ object Id3TagAndAudioEditor {
         return tag.toByteArray()
     }
 
+    internal fun isNonMpegContainerHeader(bytes: ByteArray, offset: Int = 0, limit: Int = bytes.size): Boolean {
+        val safeEnd = min(bytes.size, limit)
+        if (offset < 0 || offset >= safeEnd) return false
+        val avail = safeEnd - offset
+        if (avail >= 8) {
+            val box = String(bytes, offset + 4, 4, Charsets.ISO_8859_1)
+            if (box == "ftyp" || box == "styp" || box == "moov" || box == "moof" ||
+                box == "mdat" || box == "free" || box == "skip"
+            ) {
+                return true
+            }
+        }
+        if (avail >= 4) {
+            if (bytes[offset] == 0x1A.toByte() &&
+                bytes[offset + 1] == 0x45.toByte() &&
+                bytes[offset + 2] == 0xDF.toByte() &&
+                bytes[offset + 3] == 0xA3.toByte()
+            ) {
+                return true
+            }
+            val magic = String(bytes, offset, 4, Charsets.ISO_8859_1)
+            if (magic == "OggS" || magic == "fLaC" || magic == "RIFF") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Repairs an offline file that previously had an ID3v2 tag mistakenly prepended
+     * to a non-MPEG container (MP4/M4A/fMP4/WebM/Ogg/FLAC/WAV), restoring byte-0 magic.
+     * Returns true only when the file was corrupted and successfully repaired.
+     */
+    fun healCorruptedNonMpegOfflineFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < 24L) return false
+        val tmp = File(file.parentFile ?: return false, "${file.name}.healtmp")
+        return try {
+            val header = ByteArray(10)
+            val headerRead = FileInputStream(file).use { fis -> fis.read(header) }
+            if (headerRead < 10) return false
+            if (header[0] != 'I'.code.toByte() ||
+                header[1] != 'D'.code.toByte() ||
+                header[2] != '3'.code.toByte()
+            ) return false
+            val major = header[3].toInt() and 0xFF
+            if (major !in 2..4) return false
+            val flags = header[5].toInt() and 0xFF
+            val bodySize = readSynchsafeInt(header, 6)
+            val audioStart = 10L + bodySize.toLong() + (if ((flags and 0x10) != 0) 10L else 0L)
+            if (audioStart <= 10L || audioStart + 12L >= file.length()) return false
+
+            val magic12 = ByteArray(12)
+            val magicRead = java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(audioStart)
+                raf.read(magic12)
+            }
+            if (magicRead <= 0 || !isNonMpegContainerHeader(magic12, 0, magicRead)) {
+                return false
+            }
+
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(audioStart)
+                FileOutputStream(tmp).use { out ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = raf.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            if (tmp.length() <= 0L) {
+                try { tmp.delete() } catch (_: Throwable) {}
+                return false
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.inputStream().use { inp ->
+                    FileOutputStream(file).use { out ->
+                        inp.copyTo(out)
+                    }
+                }
+                try { tmp.delete() } catch (_: Throwable) {}
+            }
+            true
+        } catch (_: Throwable) {
+            try { tmp.delete() } catch (_: Throwable) {}
+            false
+        }
+    }
+
     fun writeId3v23ToMp3Bytes(
         rawMp3Bytes: ByteArray,
         title: String,
@@ -336,6 +426,13 @@ object Id3TagAndAudioEditor {
         coverMime: String = "image/jpeg"
     ): ByteArray {
         val audioStart = skipId3v2Offset(rawMp3Bytes)
+        if (isNonMpegContainerHeader(rawMp3Bytes, audioStart)) {
+            return if (audioStart > 0) {
+                rawMp3Bytes.copyOfRange(audioStart, rawMp3Bytes.size)
+            } else {
+                rawMp3Bytes
+            }
+        }
         val audioEnd = stripTrailingId3v1EndOffset(rawMp3Bytes, audioStart)
         val tag = buildId3v23Tag(title, artist, album, lyrics, coverBytes, coverMime)
         val audioLen = max(0, audioEnd - audioStart)
@@ -357,6 +454,26 @@ object Id3TagAndAudioEditor {
         coverMime: String = "image/jpeg"
     ): Boolean {
         if (!mp3File.exists() || !mp3File.isFile) return false
+        val head = ByteArray(16)
+        val readCount = try {
+            FileInputStream(mp3File).use { fis -> fis.read(head) }
+        } catch (_: Throwable) {
+            return false
+        }
+        if (readCount <= 0) return false
+        if (isNonMpegContainerHeader(head, 0, readCount)) {
+            return false
+        }
+        if (readCount >= 4 &&
+            head[0] == 'I'.code.toByte() &&
+            head[1] == 'D'.code.toByte() &&
+            head[2] == '3'.code.toByte() &&
+            (head[3].toInt() and 0xFF) in 2..4
+        ) {
+            if (healCorruptedNonMpegOfflineFile(mp3File)) {
+                return false
+            }
+        }
         val tmp = File(mp3File.parentFile ?: return false, "${mp3File.name}.id3tmp")
         return try {
             val raw = mp3File.readBytes()

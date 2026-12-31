@@ -31,8 +31,8 @@ android {
         applicationId = "com.zmusic.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "4.4.7"
+        versionCode = 27
+        versionName = "4.4.8"
         // Только нужные локали: меньше ресурсов в APK и быстрее старт
         resourceConfigurations += listOf("ru", "en")
         // Только реальные ARM ABI устройств (без x86/x86_64 эмуляторных .so)

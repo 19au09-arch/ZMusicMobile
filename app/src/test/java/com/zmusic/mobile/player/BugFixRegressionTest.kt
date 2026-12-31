@@ -137,4 +137,62 @@ class BugFixRegressionTest {
         val g3 = BypassChunkedDataSource.bumpPrewarmGeneration()
         assertTrue(g2 > g1 && g3 > g2)
     }
+
+    @Test
+    fun pickBestMatchingCandidate_rejectsUnrelatedAndAcceptsMatch() {
+        val target = com.zmusic.mobile.model.TrackItem(
+            id = "sc_1",
+            title = "Midnight Drift",
+            artist = "Kordhell",
+            albumTitle = "Single",
+            durationMs = 150_000L,
+            coverUrl = "",
+            thumbUrl = "",
+            source = MusicSource.SOUNDCLOUD
+        )
+        val unrelated = com.zmusic.mobile.model.TrackItem(
+            id = "ym_1",
+            title = "Солнечный день",
+            artist = "Другой Артист",
+            albumTitle = "Альбом",
+            durationMs = 210_000L,
+            coverUrl = "",
+            thumbUrl = "",
+            source = MusicSource.YANDEX
+        )
+        val matching = com.zmusic.mobile.model.TrackItem(
+            id = "ym_2",
+            title = "Midnight Drift",
+            artist = "Kordhell",
+            albumTitle = "Single",
+            durationMs = 151_000L,
+            coverUrl = "",
+            thumbUrl = "",
+            source = MusicSource.YANDEX
+        )
+        assertEquals(null, MusicSourceRouter.pickBestMatchingCandidate(target, listOf(unrelated)))
+        assertEquals(matching.id, MusicSourceRouter.pickBestMatchingCandidate(target, listOf(unrelated, matching))?.id)
+    }
+
+    @Test
+    fun expandBilingualSearchQueries_usesOxxxymironSpelling() {
+        val (queries, canonical) = MusicSourceRouter.expandBilingualSearchQueries("оксимирон")
+        assertEquals("Oxxxymiron", canonical)
+        assertTrue("Expected Oxxxymiron in $queries", queries.contains("Oxxxymiron"))
+        assertFalse("Unexpected typo Oxxxymoron in $queries", queries.contains("Oxxxymoron"))
+    }
+
+    @Test
+    fun shouldBypassHost_routesBlockedServicesAndKeepsYandexVkDirect() {
+        assertTrue(DpiBypass.shouldBypassHost("api-v2.soundcloud.com"))
+        assertTrue(DpiBypass.shouldBypassHost("playback.media-streaming.soundcloud.cloud"))
+        assertTrue(DpiBypass.shouldBypassHost("i1.sndcdn.com"))
+        assertTrue(DpiBypass.shouldBypassHost("music.youtube.com"))
+        assertTrue(DpiBypass.shouldBypassHost("rr1---sn-abc.googlevideo.com"))
+        assertTrue(DpiBypass.shouldBypassHost("open.spotify.com"))
+        assertTrue(DpiBypass.shouldBypassHost("api-partner.spotify.com"))
+        assertTrue(DpiBypass.shouldBypassHost("translate.googleapis.com"))
+        assertFalse(DpiBypass.shouldBypassHost("api.music.yandex.net"))
+        assertFalse(DpiBypass.shouldBypassHost("vk.com"))
+    }
 }

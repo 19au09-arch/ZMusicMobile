@@ -152,6 +152,7 @@ object YandexMusicApi {
 
     @Volatile
     private var singleHopFileInfoSupported: Boolean = true
+    private val singleHopFailStreak = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun initDiskCache(cacheRoot: File, appContext: android.content.Context? = null) {
         if (appContext != null) {
@@ -213,8 +214,7 @@ object YandexMusicApi {
 
     fun writeCachedLyrics(trackId: String, lrc: String) {
         if (trackId.isBlank() || lrc.length < 16) return
-        val low = lrc.lowercase()
-        if (low.contains("недоступен") || low.contains("не найден") || low.contains("загрузка текста")) return
+        if (com.zmusic.mobile.player.AudioWaveformLyricsAligner.isLyricsStatusText(lrc)) return
         synchronized(lyricsMemCache) { lyricsMemCache.put(trackId, lrc) }
         try {
             lyricsFileFor(trackId)?.writeText(lrc, Charsets.UTF_8)
@@ -333,10 +333,33 @@ object YandexMusicApi {
             okHttpClient
         }
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            return resp.code to text
+        val isIdempotentGet = method.equals("GET", ignoreCase = true) && jsonBody == null && formBody == null
+        val t0 = System.currentTimeMillis()
+        var lastErr: java.io.IOException? = null
+        val attempts = if (isIdempotentGet) 2 else 1
+        for (attempt in 0 until attempts) {
+            val req = if (attempt > 0) {
+                reqBuilder.header("Connection", "close").build()
+            } else {
+                reqBuilder.build()
+            }
+            try {
+                client.newCall(req).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    return resp.code to text
+                }
+            } catch (e: java.io.IOException) {
+                lastErr = e
+                if (attempt + 1 >= attempts || System.currentTimeMillis() - t0 >= 3_000L || Thread.currentThread().isInterrupted) {
+                    throw e
+                }
+                try { Thread.sleep(60L) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw e
+                }
+            }
         }
+        throw lastErr ?: java.io.IOException("HTTP request failed for $urlStr")
     }
 
     /**
@@ -1845,11 +1868,18 @@ object YandexMusicApi {
             val encSig = URLEncoder.encode(rawB64, "UTF-8")
             val url = "$BASE_URL/get-file-info?ts=$ts&trackId=$pureId&quality=$quality&codecs=$codecs&transports=$transports&sign=$encSig"
             val (code, body) = httpRequest(url, token = token, timeoutMs = 4500)
-            if (code in 400..404) {
+            if (code == 405 || code == 501) {
                 singleHopFileInfoSupported = false
                 return null
             }
+            if (code in 400..404) {
+                if (singleHopFailStreak.incrementAndGet() >= 3) {
+                    singleHopFileInfoSupported = false
+                }
+                return null
+            }
             if (code != 200) return null
+            singleHopFailStreak.set(0)
             val dlInfo = JSONObject(body).optJSONObject("result")?.optJSONObject("downloadInfo") ?: return null
             val direct = dlInfo.optString("url")
             direct.takeIf { it.startsWith("http") }
@@ -2918,7 +2948,11 @@ object YandexMusicApi {
         // Если ссылка ведёт на VK — подкладываем сохранённые куки VK из WebView для доступа к плейлистам
         if (urlStr.contains("vk.com", ignoreCase = true) || urlStr.contains("vk.ru", ignoreCase = true)) {
             try {
-                val vkCookie = android.webkit.CookieManager.getInstance().getCookie("https://vk.com").orEmpty()
+                val cm = android.webkit.CookieManager.getInstance()
+                val vkCookie = listOf(cm.getCookie("https://vk.com"), cm.getCookie("https://vk.ru"))
+                    .filterNotNull()
+                    .filter { it.isNotBlank() }
+                    .joinToString("; ")
                 if (vkCookie.isNotBlank()) reqBuilder.header("Cookie", vkCookie)
             } catch (_: Exception) {}
         }

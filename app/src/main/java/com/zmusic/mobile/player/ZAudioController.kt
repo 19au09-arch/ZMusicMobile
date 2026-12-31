@@ -1428,7 +1428,9 @@ class ZAudioController(context: Context) {
                     retriedExpiredUrlForToken = activeToken
                     MusicSourceRouter.invalidateCachedStreamUrl(tr.id)
                     if (attempt == 2) {
-                        DpiBypass.refreshEngineAsync()
+                        if (tr.source != MusicSource.YANDEX && tr.source != MusicSource.LOCAL) {
+                            DpiBypass.refreshEngineAsync()
+                        }
                         try { YandexMusicApi.okHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
                         try { mediaStreamHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
                     }

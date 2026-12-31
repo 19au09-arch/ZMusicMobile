@@ -84,23 +84,35 @@ class BypassChunkedDataSource(
 
         // Основной пул строго для активного воспроизведения ExoPlayer (никогда не блокирует Main thread!)
         private val prefetchPool = ThreadPoolExecutor(
-            2,
-            PREFETCH_CONCURRENCY + 4,
+            12,
+            24,
             30L,
             TimeUnit.SECONDS,
-            LinkedBlockingQueue(96),
+            LinkedBlockingQueue(128),
             { r -> Thread(r, "zmusic-chunk-${workerId.getAndIncrement()}").apply { isDaemon = true } },
             ThreadPoolExecutor.AbortPolicy()
         ).apply { allowCoreThreadTimeOut(true) }
 
         // Отдельный fire-and-forget пул для спекулятивного прогрева (устаревшие задачи тихо вытесняются)
         private val prewarmPool = ThreadPoolExecutor(
-            1,
+            4,
             6,
             20L,
             TimeUnit.SECONDS,
             LinkedBlockingQueue(32),
             { r -> Thread(r, "zmusic-prewarm-${prewarmWorkerId.getAndIncrement()}").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
+
+        // Отдельный пул для обложек SoundCloud CDN, чтобы не тормозить и не голодать аудио-пул ExoPlayer!
+        private val coverWorkerId = AtomicInteger(1)
+        private val coverChunkPool = ThreadPoolExecutor(
+            6,
+            12,
+            20L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(64),
+            { r -> Thread(r, "zmusic-cover-${coverWorkerId.getAndIncrement()}").apply { isDaemon = true } },
             ThreadPoolExecutor.DiscardOldestPolicy()
         ).apply { allowCoreThreadTimeOut(true) }
 
@@ -114,10 +126,10 @@ class BypassChunkedDataSource(
                 .dispatcher(disp)
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
-                .connectTimeout(2800, TimeUnit.MILLISECONDS)
-                .readTimeout(3600, TimeUnit.MILLISECONDS)
-                .writeTimeout(2800, TimeUnit.MILLISECONDS)
-                .callTimeout(4800, TimeUnit.MILLISECONDS)
+                .connectTimeout(3500, TimeUnit.MILLISECONDS)
+                .readTimeout(4500, TimeUnit.MILLISECONDS)
+                .writeTimeout(3000, TimeUnit.MILLISECONDS)
+                .callTimeout(6000, TimeUnit.MILLISECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .retryOnConnectionFailure(true)
@@ -293,7 +305,8 @@ class BypassChunkedDataSource(
             url: String,
             ua: String,
             start: Long,
-            endInclusive: Long
+            endInclusive: Long,
+            pool: ThreadPoolExecutor = prefetchPool
         ): ChunkResult {
             try {
                 return primaryFut.get(HEDGE_DELAY_MS, TimeUnit.MILLISECONDS)
@@ -306,7 +319,7 @@ class BypassChunkedDataSource(
             }
 
             val key = chunkKey(url, start, endInclusive)
-            val hedgeFut = prefetchPool.submit(Callable {
+            val hedgeFut = pool.submit(Callable {
                 val res = fetchRangeChunkWithRetries(url, ua, start, endInclusive)
                 trimCachesIfNeeded()
                 firstChunkCache[key] = CachedChunk(res, System.currentTimeMillis())
@@ -553,10 +566,10 @@ class BypassChunkedDataSource(
             if (!url.startsWith("http")) return null
             val ua = MusicSourceRouter.WEB_UA
             return try {
-                val firstFut = prefetchPool.submit(Callable {
+                val firstFut = coverChunkPool.submit(Callable {
                     fetchSingleRangeChunk(url, ua, 0L, SAFE_CHUNK_BYTES - 1L)
                 })
-                val firstRes = awaitChunkWithHedge(firstFut, url, ua, 0L, SAFE_CHUNK_BYTES - 1L)
+                val firstRes = awaitChunkWithHedge(firstFut, url, ua, 0L, SAFE_CHUNK_BYTES - 1L, pool = coverChunkPool)
                 if (firstRes.code == 200) {
                     return firstRes.bytes.takeIf { it.size > 256 }
                 }
@@ -577,7 +590,7 @@ class BypassChunkedDataSource(
                     val start = pos
                     val end = min(pos + SAFE_CHUNK_BYTES - 1L, totalLen - 1L)
                     val len = (end - start + 1L).toInt()
-                    val fut = prefetchPool.submit(Callable {
+                    val fut = coverChunkPool.submit(Callable {
                         fetchRangeChunkWithRetries(url, ua, start, end)
                     })
                     partFutures.add(Triple(start.toInt(), len, fut))

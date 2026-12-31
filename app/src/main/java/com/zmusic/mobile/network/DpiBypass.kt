@@ -37,7 +37,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -77,10 +77,10 @@ object DpiBypass {
     private const val KEY_DOH_ENABLED = "dpi_doh_enabled"
     private const val DNS_CACHE_TTL_MS = 20 * 60 * 1000L
     private const val DOMAIN_ROUTE_TTL_MS = 15 * 60 * 1000L
-    private const val HANDSHAKE_REPLY_TIMEOUT_MS = 2_100
-    private const val UPSTREAM_CONNECT_TIMEOUT_MS = 2_200
+    private const val HANDSHAKE_REPLY_TIMEOUT_MS = 1_600
+    private const val UPSTREAM_CONNECT_TIMEOUT_MS = 1_500
     private const val IP_PENALTY_TTL_MS = 3 * 60 * 1000L
-    private const val SEGMENT_PAUSE_MS = 3L
+    private const val SEGMENT_PAUSE_MS = 2L
 
     internal enum class BridgeRoute(val label: String) {
         CIADPI_PRIMARY("ByeDPI"),
@@ -210,20 +210,34 @@ object DpiBypass {
     private val dohEndpoints = listOf(
         "https://8.8.8.8/resolve?type=A&name=",
         "https://dns.adguard-dns.com/resolve?type=A&name=",
+        "https://dns.alidns.com/resolve?type=A&name=",
         "https://9.9.9.9:5053/dns-query?type=A&name=",
         "https://1.1.1.1/dns-query?type=A&name="
     )
 
     private val threadCounter = AtomicInteger(1)
-    private val executor = ThreadPoolExecutor(
-        4,
-        48,
+    private val dnsThreadCounter = AtomicInteger(1)
+    private val lastConnectFailedRestartMs = AtomicLong(0L)
+
+    // Неблокирующие пулы (SynchronousQueue + overflow daemon): нулевой риск self-deadlock между родителем и дочерней задачей!
+    private val bridgeExecutor = ThreadPoolExecutor(
+        0,
+        96,
         30L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(128),
+        SynchronousQueue(),
         { r -> Thread(r, "zmusic-dpi-${threadCounter.getAndIncrement()}").apply { isDaemon = true } },
-        ThreadPoolExecutor.DiscardPolicy()
-    ).apply { allowCoreThreadTimeOut(true) }
+        { r, _ -> Thread(r, "zmusic-dpi-overflow-${threadCounter.getAndIncrement()}").apply { isDaemon = true; start() } }
+    )
+    private val dnsExecutor = ThreadPoolExecutor(
+        0,
+        32,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        { r -> Thread(r, "zmusic-dns-${dnsThreadCounter.getAndIncrement()}").apply { isDaemon = true } },
+        { r, _ -> Thread(r, "zmusic-dns-overflow-${dnsThreadCounter.getAndIncrement()}").apply { isDaemon = true; start() } }
+    )
 
     private val engineLock = Any()
 
@@ -266,7 +280,7 @@ object DpiBypass {
         } else if (cachedVpnActive) {
             engineStatus = "VPN активен • Авто-пауза ByeDPI (прямой туннель)"
         } else {
-            executor.execute {
+            bridgeExecutor.execute {
                 ensureBridgeAndEngineRunning()
                 prewarmCoreDns()
                 prewarmCiadpiStrategies()
@@ -388,7 +402,7 @@ object DpiBypass {
         if (vpnNow) {
             // VPN включился — мгновенно гасим локальный ciadpi и сбрасываем сокеты, чтобы трафик шёл чисто через VPN!
             engineStatus = "VPN активен • Авто-пауза ByeDPI (прямой туннель)"
-            executor.execute {
+            bridgeExecutor.execute {
                 synchronized(engineLock) {
                     stopNativeCiadpiLocked()
                 }
@@ -396,7 +410,7 @@ object DpiBypass {
             }
             return
         }
-        executor.execute {
+        bridgeExecutor.execute {
             synchronized(engineLock) {
                 stopNativeCiadpiLocked()
             }
@@ -414,7 +428,7 @@ object DpiBypass {
         if (!isEnabled()) return
         ipHealthMap.clear()
         domainRouteCache.clear()
-        executor.execute {
+        bridgeExecutor.execute {
             synchronized(engineLock) {
                 stopNativeCiadpiLocked()
             }
@@ -438,7 +452,7 @@ object DpiBypass {
             "api-partner.spotify.com"
         )
         for (h in coreHosts) {
-            executor.execute {
+            dnsExecutor.execute {
                 try { resolveAddresses(h) } catch (_: Exception) {}
             }
         }
@@ -464,7 +478,7 @@ object DpiBypass {
             "https://i1.sndcdn.com/"
         )
         for (u in warmUrls) {
-            executor.execute {
+            bridgeExecutor.execute {
                 try {
                     val req = Request.Builder()
                         .url(u)
@@ -491,7 +505,7 @@ object DpiBypass {
         } else if (isVpnActive(forceRefresh = true)) {
             engineStatus = "VPN активен • Авто-пауза ByeDPI (прямой туннель)"
         } else {
-            executor.execute {
+            bridgeExecutor.execute {
                 ensureBridgeAndEngineRunning()
                 prewarmCiadpiStrategies()
             }
@@ -545,12 +559,22 @@ object DpiBypass {
 
         override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
             if (sa is InetSocketAddress && sa.address?.isLoopbackAddress == true) {
+                val bridgeDead = bridgeServerSocket == null || bridgeServerSocket?.isClosed == true
+                val ciadpiDead = ciadpiProcess?.isAlive != true
+                if (!bridgeDead && !ciadpiDead) return
+                val now = System.currentTimeMillis()
+                val prev = lastConnectFailedRestartMs.get()
+                if (now - prev < 3_000L || !lastConnectFailedRestartMs.compareAndSet(prev, now)) return
                 synchronized(engineLock) {
-                    stopBridgeLocked()
-                    stopNativeCiadpiLocked()
+                    if (bridgeServerSocket == null || bridgeServerSocket?.isClosed == true) {
+                        stopBridgeLocked()
+                    }
+                    if (ciadpiProcess?.isAlive != true) {
+                        stopNativeCiadpiLocked()
+                    }
                 }
                 if (isEnabled()) {
-                    executor.execute { ensureBridgeAndEngineRunning() }
+                    bridgeExecutor.execute { ensureBridgeAndEngineRunning() }
                 }
             }
         }
@@ -602,6 +626,8 @@ object DpiBypass {
         sb.appendLine("DNS SC: ${scIps.firstOrNull()?.hostAddress ?: "FAIL"}")
 
         val probes = listOf(
+            "Яндекс Музыка" to "https://api.music.yandex.net/landing3/chart",
+            "VK" to "https://vk.com",
             "SoundCloud API" to "https://soundcloud.com",
             "SoundCloud CDN" to "https://playback.media-streaming.soundcloud.cloud",
             "YouTube" to "https://music.youtube.com/generate_204",
@@ -693,7 +719,7 @@ object DpiBypass {
             val process = ProcessBuilder(cmd)
                 .redirectErrorStream(true)
                 .start()
-            executor.execute {
+            Thread({
                 try {
                     BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                         var line: String?
@@ -703,6 +729,9 @@ object DpiBypass {
                         }
                     }
                 } catch (_: Exception) {}
+            }, "zmusic-ciadpi-log-${if (youtubeFirst) "yt" else "main"}").apply {
+                isDaemon = true
+                start()
             }
             if (waitForPortReady(port, process, 1200L)) {
                 process to port
@@ -981,7 +1010,10 @@ object DpiBypass {
             val ss = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
             bridgeServerSocket = ss
             bridgePort = ss.localPort
-            executor.execute { bridgeAcceptLoop(ss) }
+            Thread({ bridgeAcceptLoop(ss) }, "zmusic-dpi-accept").apply {
+                isDaemon = true
+                start()
+            }
             bridgePort
         } catch (_: Exception) {
             -1
@@ -1002,7 +1034,7 @@ object DpiBypass {
                     try { client.close() } catch (_: Exception) {}
                     continue
                 }
-                executor.execute { handleBridgeClient(client) }
+                bridgeExecutor.execute { handleBridgeClient(client) }
             } catch (_: Exception) {
                 if (ss.isClosed) break
             }
@@ -1041,14 +1073,20 @@ object DpiBypass {
                 return
             }
 
+            if (targetPort !in listOf(80, 443, 8443)) {
+                clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                clientOut.flush()
+                return
+            }
+
             // Защита от SSRF: блокируем доступ к локальным портам телефона и приватной домашней LAN (192.168.*, 10.*, 127.*)
             val addresses = rankAddressesByHealth(
                 resolveHostForBridge(targetHost).filter { addr ->
                     !addr.isLoopbackAddress && !addr.isSiteLocalAddress && !addr.isLinkLocalAddress && !addr.isAnyLocalAddress
                 }
             )
-            if (addresses.isEmpty() || targetPort !in listOf(80, 443, 8443)) {
-                clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            if (addresses.isEmpty()) {
+                clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 clientOut.flush()
                 return
             }
@@ -1061,7 +1099,8 @@ object DpiBypass {
             val initialPacket = readInitialClientPacket(clientIn) ?: return
 
             val familyKey = domainFamilyKey(targetHost)
-            val routeAttempts = ArrayList<Pair<BridgeRoute, Int>>(5)
+            val routeAttempts = ArrayList<Pair<BridgeRoute, Int>>(4)
+            val cached = domainRouteCache[familyKey]
             if (isEnabled() && shouldBypassHost(targetHost)) {
                 val primaryPort = ensureHealthyCiadpiPortForHost(targetHost)
                 val altPort = getAltCiadpiPortForHost(targetHost)
@@ -1070,7 +1109,6 @@ object DpiBypass {
                 routeAttempts.add(BridgeRoute.KOTLIN_TLS_SPLIT to -1)
                 routeAttempts.add(BridgeRoute.DIRECT_PLAIN to -1)
 
-                val cached = domainRouteCache[familyKey]
                 if (cached != null && (System.currentTimeMillis() - cached.second) < DOMAIN_ROUTE_TTL_MS) {
                     val idx = routeAttempts.indexOfFirst { it.first == cached.first }
                     if (idx > 0) {
@@ -1085,49 +1123,51 @@ object DpiBypass {
             val replyBuf = ByteArray(16 * 1024)
             var firstReplyLen = 0
             for ((route, routePort) in routeAttempts) {
-                val tries = if (route == BridgeRoute.CIADPI_PRIMARY) 2 else 1
-                var connectedForRoute = false
-                repeat(tries) {
-                    if (connectedForRoute) return@repeat
-                    val candSocket = when (route) {
-                        BridgeRoute.CIADPI_PRIMARY, BridgeRoute.CIADPI_ALT -> {
-                            if (routePort > 0) connectViaCiadpiSocks5Ip(routePort, addresses, targetPort) else null
-                        }
-                        BridgeRoute.KOTLIN_TLS_SPLIT, BridgeRoute.DIRECT_PLAIN -> {
-                            connectDirectTcp(addresses, targetPort)
-                        }
-                    } ?: return@repeat
+                val routeT0 = System.currentTimeMillis()
+                val conn = when (route) {
+                    BridgeRoute.CIADPI_PRIMARY, BridgeRoute.CIADPI_ALT -> {
+                        if (routePort > 0) connectViaCiadpiSocks5Ip(routePort, addresses, targetPort) else null
+                    }
+                    BridgeRoute.KOTLIN_TLS_SPLIT, BridgeRoute.DIRECT_PLAIN -> {
+                        connectDirectTcp(addresses, targetPort)
+                    }
+                } ?: continue
+                val candSocket = conn.first
+                val usedAddr = conn.second
 
-                    try {
-                        candSocket.tcpNoDelay = true
-                        candSocket.soTimeout = HANDSHAKE_REPLY_TIMEOUT_MS
-                        val candOut = candSocket.getOutputStream()
-                        val candIn = candSocket.getInputStream()
+                try {
+                    candSocket.tcpNoDelay = true
+                    candSocket.soTimeout = HANDSHAKE_REPLY_TIMEOUT_MS
+                    val candOut = candSocket.getOutputStream()
+                    val candIn = candSocket.getInputStream()
 
-                        if (route == BridgeRoute.KOTLIN_TLS_SPLIT && isTlsClientHelloRecord(initialPacket)) {
-                            writeClientHelloBufferSplit(candOut, initialPacket)
-                        } else {
-                            candOut.write(initialPacket)
-                            candOut.flush()
-                        }
+                    if (route == BridgeRoute.KOTLIN_TLS_SPLIT && isTlsClientHelloRecord(initialPacket)) {
+                        writeClientHelloBufferSplit(candOut, initialPacket)
+                    } else {
+                        candOut.write(initialPacket)
+                        candOut.flush()
+                    }
 
-                        val n = candIn.read(replyBuf)
-                        val isFatalAlert = n >= 7 &&
-                            (replyBuf[0].toInt() and 0xFF) == 0x15 &&
-                            (replyBuf[5].toInt() and 0xFF) == 0x02
-                        if (n > 0 && !isFatalAlert) {
-                            upstream = candSocket
-                            firstReplyLen = n
-                            connectedForRoute = true
-                            domainRouteCache[familyKey] = route to System.currentTimeMillis()
-                        } else {
-                            try { candSocket.close() } catch (_: Exception) {}
-                        }
-                    } catch (_: Exception) {
+                    val n = candIn.read(replyBuf)
+                    val isFatalAlert = n >= 7 &&
+                        (replyBuf[0].toInt() and 0xFF) == 0x15 &&
+                        (replyBuf[5].toInt() and 0xFF) == 0x02
+                    if (n > 0 && !isFatalAlert) {
+                        upstream = candSocket
+                        firstReplyLen = n
+                        recordIpSuccess(usedAddr, System.currentTimeMillis() - routeT0)
+                        domainRouteCache[familyKey] = route to System.currentTimeMillis()
+                        break
+                    } else {
+                        recordIpFailure(usedAddr)
+                        if (cached?.first == route) domainRouteCache.remove(familyKey)
                         try { candSocket.close() } catch (_: Exception) {}
                     }
+                } catch (_: Exception) {
+                    recordIpFailure(usedAddr)
+                    if (cached?.first == route) domainRouteCache.remove(familyKey)
+                    try { candSocket.close() } catch (_: Exception) {}
                 }
-                if (connectedForRoute) break
             }
 
             val activeUpstream = upstream ?: return
@@ -1144,7 +1184,7 @@ object DpiBypass {
             val upstreamIn = activeUpstream.getInputStream()
             val upstreamOut = activeUpstream.getOutputStream()
 
-            val downstreamTask = executor.submit {
+            val downstreamTask = bridgeExecutor.submit {
                 relayStream(upstreamIn, clientOut)
                 try { client.shutdownOutput() } catch (_: Exception) {}
             }
@@ -1200,8 +1240,8 @@ object DpiBypass {
         cPort: Int,
         addresses: List<InetAddress>,
         targetPort: Int
-    ): Socket? {
-        for (addr in addresses.take(4)) {
+    ): Pair<Socket, InetAddress>? {
+        for (addr in addresses.take(2)) {
             val rawIp = addr.address
             val atyp: Byte = when (rawIp.size) {
                 4 -> 0x01
@@ -1209,7 +1249,6 @@ object DpiBypass {
                 else -> continue
             }
             val s = Socket()
-            val t0 = System.currentTimeMillis()
             try {
                 s.tcpNoDelay = true
                 s.keepAlive = true
@@ -1257,8 +1296,7 @@ object DpiBypass {
                     else -> throw IOException("SOCKS5 bad atyp")
                 }
                 if (skip > 0) readFully(inp, ByteArray(skip), 0, skip)
-                recordIpSuccess(addr, System.currentTimeMillis() - t0)
-                return s
+                return s to addr
             } catch (_: Exception) {
                 recordIpFailure(addr)
                 try { s.close() } catch (_: Exception) {}
@@ -1267,16 +1305,14 @@ object DpiBypass {
         return null
     }
 
-    private fun connectDirectTcp(addresses: List<InetAddress>, port: Int): Socket? {
-        for (addr in addresses.take(4)) {
+    private fun connectDirectTcp(addresses: List<InetAddress>, port: Int): Pair<Socket, InetAddress>? {
+        for (addr in addresses.take(2)) {
             val s = Socket()
-            val t0 = System.currentTimeMillis()
             try {
                 s.tcpNoDelay = true
                 s.keepAlive = true
                 s.connect(InetSocketAddress(addr, port), UPSTREAM_CONNECT_TIMEOUT_MS)
-                recordIpSuccess(addr, System.currentTimeMillis() - t0)
-                return s
+                return s to addr
             } catch (_: Exception) {
                 recordIpFailure(addr)
                 try { s.close() } catch (_: Exception) {}
@@ -1317,7 +1353,7 @@ object DpiBypass {
         }
         // Коалесцируем параллельные запросы одного и того же хоста (8 потоков чанков = 1 общая DoH-гонка вместо 32!)
         val fut = inflightDns.computeIfAbsent(key) {
-            executor.submit(Callable {
+            dnsExecutor.submit(Callable {
                 try {
                     val resolved = resolveViaDohParallel(hostname)
                     if (resolved.isNotEmpty()) {
@@ -1343,7 +1379,7 @@ object DpiBypass {
         val remaining = AtomicInteger(dohEndpoints.size)
 
         for (base in dohEndpoints) {
-            executor.execute {
+            dnsExecutor.execute {
                 try {
                     if (winner.get() != null) return@execute
                     val req = Request.Builder()
@@ -1461,6 +1497,20 @@ object DpiBypass {
         val verMinor = fullRecord[2]
         val payloadStart = 5
         val sni = parseClientHelloSni(fullRecord, 0, fullRecord.size)
+        if (sni != null && (sni.endOffset - sni.startOffset) >= 4) {
+            val split1 = (sni.startOffset + 1 - payloadStart).coerceIn(8, recordLen - 3)
+            val split2 = (((sni.startOffset + sni.endOffset) / 2) - payloadStart).coerceIn(split1 + 1, recordLen - 1)
+            writeSingleTlsRecord(upstreamOut, verMajor, verMinor, fullRecord, payloadStart, split1)
+            try { Thread.sleep(SEGMENT_PAUSE_MS) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            writeSingleTlsRecord(upstreamOut, verMajor, verMinor, fullRecord, payloadStart + split1, split2 - split1)
+            try { Thread.sleep(SEGMENT_PAUSE_MS) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            writeSingleTlsRecord(upstreamOut, verMajor, verMinor, fullRecord, payloadStart + split2, recordLen - split2)
+            return
+        }
         val splitPos = if (sni != null) {
             (sni.startOffset + 1 - payloadStart).coerceIn(8, recordLen - 1)
         } else {

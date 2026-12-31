@@ -4,6 +4,9 @@ import android.content.Context
 import com.zmusic.mobile.network.YandexMusicApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONArray
@@ -358,13 +361,11 @@ object LyricsTranslator {
                 return@withContext Result.success(lines.map { "" })
             }
 
-            val translatedUnique = ArrayList<String>(uniqueLines.size)
-            var offset = 0
-            while (offset < uniqueLines.size) {
-                val end = minOf(uniqueLines.size, offset + BATCH_SIZE)
-                val chunk = uniqueLines.subList(offset, end)
-                translatedUnique.addAll(translateBatch(chunk))
-                offset = end
+            val chunks = uniqueLines.chunked(BATCH_SIZE)
+            val translatedUnique = coroutineScope {
+                chunks.map { chunk ->
+                    async(Dispatchers.IO) { translateBatch(chunk) }
+                }.awaitAll().flatten()
             }
 
             val hasAnyTranslation = translatedUnique.any { it.isNotBlank() }

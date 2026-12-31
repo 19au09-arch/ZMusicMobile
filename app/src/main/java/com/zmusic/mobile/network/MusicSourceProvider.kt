@@ -140,13 +140,29 @@ object MusicSourceRouter {
         } catch (_: Exception) {}
     }
 
-    fun hasVkSession(): Boolean {
+    private fun getVkCookies(): String {
         return try {
-            val c = android.webkit.CookieManager.getInstance().getCookie("https://vk.com").orEmpty()
-            c.contains("remixsid=")
+            val cm = android.webkit.CookieManager.getInstance()
+            val merged = LinkedHashMap<String, String>()
+            for (domain in listOf("https://vk.com", "https://m.vk.com", "https://vk.ru", "https://m.vk.ru")) {
+                val raw = cm.getCookie(domain).orEmpty()
+                if (raw.isBlank()) continue
+                for (pair in raw.split(";")) {
+                    val trimmed = pair.trim()
+                    val eq = trimmed.indexOf('=')
+                    if (eq > 0) {
+                        merged[trimmed.substring(0, eq).trim()] = trimmed
+                    }
+                }
+            }
+            merged.values.joinToString("; ")
         } catch (_: Exception) {
-            false
+            ""
         }
+    }
+
+    fun hasVkSession(): Boolean {
+        return getVkCookies().contains("remixsid=")
     }
 
     fun updateSoundCloudClientId(cid: String) {
@@ -469,15 +485,19 @@ object MusicSourceRouter {
                         batch.map { jsUrl ->
                             async(Dispatchers.IO) {
                                 try {
-                                    val (jc, js) = httpGet(jsUrl)
-                                    val body = if (jc == 200 && js.isNotBlank()) {
-                                        js
-                                    } else {
-                                        // Фоллбэк против 16 КБ троттлинга CloudFront/a-v2.sndcdn.com: качаем JS параллельными чанками
+                                    val body = if (DpiBypass.isEnabled()) {
+                                        // Против 16 КБ троттлинга CloudFront/a-v2.sndcdn.com: сразу качаем JS параллельными чанками!
                                         com.zmusic.mobile.player.BypassChunkedDataSource
                                             .downloadBytesViaBypass(jsUrl)
                                             ?.toString(Charsets.UTF_8)
                                             .orEmpty()
+                                            .ifBlank {
+                                                val (jc, js) = httpGet(jsUrl)
+                                                if (jc == 200) js else ""
+                                            }
+                                    } else {
+                                        val (jc, js) = httpGet(jsUrl)
+                                        if (jc == 200) js else ""
                                     }
                                     if (body.isNotBlank()) {
                                         SC_CLIENT_ID_REGEX.find(body)?.groupValues?.getOrNull(1)
@@ -656,8 +676,6 @@ object MusicSourceRouter {
                 if (code == 401 || code == 403 || code == 0) {
                     if (code == 401 || code == 403) {
                         cid = ensureSoundCloudClientId(forceRefresh = true)
-                    } else {
-                        try { openHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
                     }
                     if (cid.isNotBlank()) {
                         val retry = httpGet(
@@ -940,7 +958,7 @@ object MusicSourceRouter {
         "Big Baby Tape" to listOf("биг бейби тейп", "тейп", "big baby tape"),
         "Платина" to listOf("platina", "платина"),
         "Скриптонит" to listOf("scriptonite", "skriptonit", "скриптонит"),
-        "Oxxxymoron" to listOf("оксимирон", "окси"),
+        "Oxxxymiron" to listOf("оксимирон", "окси"),
         "Markul" to listOf("маркул"),
         "SALUKI" to listOf("салуки"),
         "Toxi$" to listOf("токсис", "toxis"),
@@ -965,7 +983,7 @@ object MusicSourceRouter {
         "Егор Крид" to listOf("egor kreed", "крид", "егор крид")
     )
 
-    private fun expandBilingualSearchQueries(rawQuery: String): Pair<List<String>, String?> {
+    internal fun expandBilingualSearchQueries(rawQuery: String): Pair<List<String>, String?> {
         val clean = rawQuery.trim()
         val low = clean.lowercase()
         val out = LinkedHashSet<String>()
@@ -1267,67 +1285,80 @@ object MusicSourceRouter {
             if (query.isBlank()) return@withContext emptyList()
             val (expandedTerms, canonicalArtist) = expandBilingualSearchQueries(query)
 
-            try {
-                var tok = ensureSpotifyAnonymousToken()
-                if (tok.isNotBlank()) {
-                    var hash = cachedSpotifySearchHash
-                    repeat(2) { attempt ->
-                        val batches = coroutineScope {
-                            expandedTerms.map { term ->
-                                async(Dispatchers.IO) {
-                                    querySpotifyPathfinderOnceSync(term, tok, hash, likedIds, limit)
-                                }
-                            }.awaitAll()
-                        }
-                        val firstCode = batches.firstOrNull()?.first ?: 0
-                        val firstBody = batches.firstOrNull()?.second.orEmpty()
-                        if (firstCode == 401 && attempt == 0) {
-                            userSpotifyBearerToken = ""
-                            tok = ensureSpotifyAnonymousToken(forceRefresh = true)
-                            return@repeat
-                        }
-                        if (firstCode == 200 && firstBody.contains("PersistedQueryNotFound") && attempt == 0) {
-                            hash = refreshSpotifySearchHashSync()
-                            return@repeat
-                        }
-                        val merged = ArrayList<TrackItem>()
-                        val seenIds = HashSet<String>()
-                        val seenKeys = HashSet<String>()
-                        for ((_, _, list) in batches) {
-                            for (tr in list) {
-                                val dk = normalizeDedupKey(tr)
-                                if (seenIds.add(tr.id) && (dk.length <= 3 || seenKeys.add(dk))) {
-                                    merged.add(tr)
+            // Гонка: Pathfinder v2 (ограничен 3.2с) параллельно с глобальным каталогом (iTunes US + Deezer + iTunes RU)
+            val (pfResult, fallbackLists) = coroutineScope {
+                val pfJob = async(Dispatchers.IO) {
+                    withTimeoutOrNull(3_200L) {
+                        try {
+                            var tok = ensureSpotifyAnonymousToken()
+                            if (tok.isNotBlank()) {
+                                var hash = cachedSpotifySearchHash
+                                repeat(2) { attempt ->
+                                    val batches = coroutineScope {
+                                        expandedTerms.map { term ->
+                                            async(Dispatchers.IO) {
+                                                querySpotifyPathfinderOnceSync(term, tok, hash, likedIds, limit)
+                                            }
+                                        }.awaitAll()
+                                    }
+                                    val firstCode = batches.firstOrNull()?.first ?: 0
+                                    val firstBody = batches.firstOrNull()?.second.orEmpty()
+                                    if (firstCode == 401 && attempt == 0) {
+                                        userSpotifyBearerToken = ""
+                                        tok = ensureSpotifyAnonymousToken(forceRefresh = true)
+                                        return@repeat
+                                    }
+                                    if (firstCode == 200 && firstBody.contains("PersistedQueryNotFound") && attempt == 0) {
+                                        hash = refreshSpotifySearchHashSync()
+                                        return@repeat
+                                    }
+                                    val merged = ArrayList<TrackItem>()
+                                    val seenIds = HashSet<String>()
+                                    val seenKeys = HashSet<String>()
+                                    for ((_, _, list) in batches) {
+                                        for (tr in list) {
+                                            val dk = normalizeDedupKey(tr)
+                                            if (seenIds.add(tr.id) && (dk.length <= 3 || seenKeys.add(dk))) {
+                                                merged.add(tr)
+                                            }
+                                        }
+                                    }
+                                    if (merged.isNotEmpty()) {
+                                        return@withTimeoutOrNull rankTracksForArtistQuery(merged, query, canonicalArtist).take(limit)
+                                    }
                                 }
                             }
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+                        emptyList()
+                    }.orEmpty()
+                }
+                val fbJob = async(Dispatchers.IO) {
+                    coroutineScope {
+                        val jobs = buildList {
+                            for (term in expandedTerms.take(2)) {
+                                add(async(Dispatchers.IO) {
+                                    searchItunesCatalogAsSource(term, "US", MusicSource.SPOTIFY, "sp_us_", likedIds, limit)
+                                })
+                                add(async(Dispatchers.IO) {
+                                    searchDeezerAsSource(term, MusicSource.SPOTIFY, "sp_dz_", likedIds, limit)
+                                })
+                            }
+                            expandedTerms.firstOrNull()?.let { firstTerm ->
+                                add(async(Dispatchers.IO) {
+                                    searchItunesCatalogAsSource(firstTerm, "RU", MusicSource.SPOTIFY, "sp_ru_", likedIds, 15)
+                                })
+                            }
                         }
-                        if (merged.isNotEmpty()) {
-                            return@withContext rankTracksForArtistQuery(merged, query, canonicalArtist).take(limit)
-                        }
+                        jobs.awaitAll()
                     }
                 }
-            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-
-            // Бронебойный глобальный фолбэк (если Spotify заблокировал RU IP без VPN):
-            // параллельно опрашиваем глобальный каталог US (где лежат ВСЕ удалённые из РФ релизы FACE и др.!) + RU + Deezer!
-            val fallbackLists = coroutineScope {
-                val jobs = buildList {
-                    for (term in expandedTerms.take(2)) {
-                        add(async(Dispatchers.IO) {
-                            searchItunesCatalogAsSource(term, "US", MusicSource.SPOTIFY, "sp_us_", likedIds, limit)
-                        })
-                        add(async(Dispatchers.IO) {
-                            searchDeezerAsSource(term, MusicSource.SPOTIFY, "sp_dz_", likedIds, limit)
-                        })
-                    }
-                    expandedTerms.firstOrNull()?.let { firstTerm ->
-                        add(async(Dispatchers.IO) {
-                            searchItunesCatalogAsSource(firstTerm, "RU", MusicSource.SPOTIFY, "sp_ru_", likedIds, 15)
-                        })
-                    }
-                }
-                jobs.awaitAll()
+                pfJob.await() to fbJob.await()
             }
+
+            if (pfResult.isNotEmpty()) {
+                return@withContext pfResult
+            }
+
             val seenKeys = HashSet<String>()
             val combined = ArrayList<TrackItem>()
             for (lst in fallbackLists) {
@@ -1341,20 +1372,87 @@ object MusicSourceRouter {
             rankTracksForArtistQuery(combined, query, canonicalArtist).take(limit)
         }
 
+    private fun fetchItunesUsTopAsSpotify(likedIds: Set<String>): List<TrackItem> {
+        return try {
+            val (code, body) = httpGet("https://itunes.apple.com/us/rss/topsongs/limit=30/json")
+            if (code != 200 || !body.trimStart().startsWith("{")) return emptyList()
+            val entries = JSONObject(body).optJSONObject("feed")?.optJSONArray("entry") ?: return emptyList()
+            val out = ArrayList<TrackItem>(entries.length())
+            for (i in 0 until entries.length()) {
+                val e = entries.optJSONObject(i) ?: continue
+                val title = e.optJSONObject("im:name")?.optString("label").orEmpty().trim()
+                val artist = e.optJSONObject("im:artist")?.optString("label").orEmpty().trim()
+                val rawId = e.optJSONObject("id")?.optJSONObject("attributes")?.optString("im:id").orEmpty()
+                    .ifBlank { "${i}_${title.hashCode()}" }
+                val imgs = e.optJSONArray("im:image")
+                val thumb = imgs?.optJSONObject(imgs.length() - 1)?.optString("label").orEmpty()
+                val cover = thumb.replace("170x170bb", "600x600bb")
+                if (title.isBlank()) continue
+                val tid = "sp_us_$rawId"
+                out.add(
+                    TrackItem(
+                        id = tid,
+                        title = title,
+                        artist = artist.ifBlank { "Spotify" },
+                        albumTitle = "Spotify Top 50",
+                        durationMs = 0L,
+                        coverUrl = cover,
+                        thumbUrl = thumb.ifBlank { cover },
+                        liked = likedIds.contains(tid),
+                        source = MusicSource.SPOTIFY,
+                        sourceMeta = "$artist $title"
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     suspend fun fetchSpotifyChart(likedIds: Set<String>): List<TrackItem> =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             if (cachedSpotifyChartTracks.isNotEmpty() && now - cachedSpotifyChartTs < 30 * 60 * 1000L) {
                 return@withContext cachedSpotifyChartTracks.map { it.copy(liked = likedIds.contains(it.id)) }
             }
-            try {
-                ensureSpotifyAnonymousToken(forceRefresh = true)
-                if (cachedSpotifyChartTracks.isNotEmpty()) {
-                    // Дополняем обложки из Deezer/Spotify при желании, либо сразу отдаём Top 50
-                    return@withContext cachedSpotifyChartTracks.map { it.copy(liked = likedIds.contains(it.id)) }
+            val (spTop, usTop, dzTop) = coroutineScope {
+                val spJob = async(Dispatchers.IO) {
+                    withTimeoutOrNull(3_800L) {
+                        try {
+                            val (code, html) = httpGet(
+                                SPOTIFY_TOP50_EMBED,
+                                mapOf("Accept-Language" to "ru-RU,ru;q=0.9,en-US;q=0.8")
+                            )
+                            if (code == 200 && html.contains("__NEXT_DATA__")) {
+                                val m = Regex("""<script id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL).find(html)
+                                if (m != null) {
+                                    val nd = m.groupValues[1]
+                                    val tok = Regex(""""accessToken"\s*:\s*"([^"]+)"""").find(nd)?.groupValues?.getOrNull(1).orEmpty()
+                                    if (tok.length >= 20) {
+                                        cachedSpotifyToken = tok
+                                        cachedSpotifyTokenTs = now
+                                    }
+                                    parseSpotifyEmbedTrackList(nd, likedIds)
+                                } else emptyList()
+                            } else emptyList()
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
+                    }.orEmpty()
                 }
-            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-            fetchDeezerChartAsSource(MusicSource.SPOTIFY, "sp_dz_", likedIds)
+                val usJob = async(Dispatchers.IO) {
+                    withTimeoutOrNull(3_000L) { fetchItunesUsTopAsSpotify(likedIds) }.orEmpty()
+                }
+                val dzJob = async(Dispatchers.IO) {
+                    withTimeoutOrNull(3_000L) { fetchDeezerChartAsSource(MusicSource.SPOTIFY, "sp_dz_", likedIds) }.orEmpty()
+                }
+                Triple(spJob.await(), usJob.await(), dzJob.await())
+            }
+            val picked = spTop.ifEmpty { usTop }.ifEmpty { dzTop }
+            if (picked.isNotEmpty()) {
+                cachedSpotifyChartTracks = picked
+                cachedSpotifyChartTs = now
+            }
+            picked.map { it.copy(liked = likedIds.contains(it.id)) }
         }
 
     // ============================================================================================
@@ -1414,46 +1512,45 @@ object MusicSourceRouter {
     }
 
     private fun queryVkLoggedInAudioSync(query: String, section: String, likedIds: Set<String>, limit: Int): List<TrackItem> {
-        val cookie = try {
-            android.webkit.CookieManager.getInstance().getCookie("https://vk.com").orEmpty()
-        } catch (_: Exception) { "" }
+        val cookie = getVkCookies()
         if (!cookie.contains("remixsid=")) return emptyList()
-        return try {
-            val form = buildString {
-                append("al=1&act=section&claim=0&is_layer=0&section=").append(URLEncoder.encode(section, "UTF-8"))
-                if (query.isNotBlank()) {
-                    append("&q=").append(URLEncoder.encode(query, "UTF-8"))
-                }
+        val form = buildString {
+            append("al=1&act=section&claim=0&is_layer=0&section=").append(URLEncoder.encode(section, "UTF-8"))
+            if (query.isNotBlank()) {
+                append("&q=").append(URLEncoder.encode(query, "UTF-8"))
             }
-            val formMt = "application/x-www-form-urlencoded; charset=UTF-8".toMediaType()
-            val req = Request.Builder()
-                .url("https://vk.com/al_audio.php")
-                .header("User-Agent", WEB_UA)
-                .header("Cookie", cookie)
-                .header("X-Requested-With", "XMLHttpRequest")
-                .header("Referer", "https://vk.com/audio")
-                .header("Origin", "https://vk.com")
-                .post(form.toRequestBody(formMt))
-                .build()
-            openHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
-                var body = resp.body?.string().orEmpty().trim()
-                if (body.startsWith("<!--")) {
-                    val cut = body.indexOf('{').takeIf { it >= 0 } ?: body.indexOf('[')
-                    if (cut >= 0) body = body.substring(cut)
-                }
-                val out = ArrayList<TrackItem>()
-                val seen = HashSet<String>()
-                if (body.startsWith("{")) {
-                    parseVkAudioArray(JSONObject(body), out, seen, likedIds)
-                } else if (body.startsWith("[")) {
-                    parseVkAudioArray(JSONArray(body), out, seen, likedIds)
-                }
-                out.take(limit)
-            }
-        } catch (_: Exception) {
-            emptyList()
         }
+        val formMt = "application/x-www-form-urlencoded; charset=UTF-8".toMediaType()
+        for (base in listOf("https://vk.com", "https://vk.ru")) {
+            try {
+                val req = Request.Builder()
+                    .url("$base/al_audio.php")
+                    .header("User-Agent", WEB_UA)
+                    .header("Cookie", cookie)
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Referer", "$base/audio")
+                    .header("Origin", base)
+                    .post(form.toRequestBody(formMt))
+                    .build()
+                openHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    var body = resp.body?.string().orEmpty().trim()
+                    if (body.startsWith("<!--")) {
+                        val cut = body.indexOf('{').takeIf { it >= 0 } ?: body.indexOf('[')
+                        if (cut >= 0) body = body.substring(cut)
+                    }
+                    val out = ArrayList<TrackItem>()
+                    val seen = HashSet<String>()
+                    if (body.startsWith("{")) {
+                        parseVkAudioArray(JSONObject(body), out, seen, likedIds)
+                    } else if (body.startsWith("[")) {
+                        parseVkAudioArray(JSONArray(body), out, seen, likedIds)
+                    }
+                    if (out.isNotEmpty()) return out.take(limit)
+                }
+            } catch (_: Exception) {}
+        }
+        return emptyList()
     }
 
     private fun searchDeezerAsSource(
@@ -1582,23 +1679,31 @@ object MusicSourceRouter {
     suspend fun searchVk(query: String, likedIds: Set<String>, limit: Int = 25): List<TrackItem> =
         withContext(Dispatchers.IO) {
             if (query.isBlank()) return@withContext emptyList()
+            val (expandedTerms, canonicalArtist) = expandBilingualSearchQueries(query)
             // 1. Если пользователь вошёл в VK (в т.ч. через перенос аккаунта) — ищем напрямую в VK al_audio.php!
-            val nativeVk = queryVkLoggedInAudioSync(query, "search", likedIds, limit)
-            if (nativeVk.isNotEmpty()) return@withContext nativeVk
+            for (term in expandedTerms.take(2)) {
+                val nativeVk = queryVkLoggedInAudioSync(term, "search", likedIds, limit)
+                if (nativeVk.isNotEmpty()) {
+                    return@withContext rankTracksForArtistQuery(nativeVk, query, canonicalArtist).take(limit)
+                }
+            }
 
-            // 2. Без логина в VK — мгновенный RU-каталог (iTunes RU + Deezer) с полным воспроизведением!
-            val (ruList, dzList) = coroutineScope {
-                val ruJob = async(Dispatchers.IO) { searchItunesRuAsVk(query, likedIds, limit) }
-                val dzJob = async(Dispatchers.IO) { searchDeezerAsSource(query, MusicSource.VK, "vk_dz_", likedIds, limit) }
-                ruJob.await() to dzJob.await()
+            // 2. Без логина в VK — мгновенный RU-каталог (iTunes RU + Deezer) с билингвальным расширением!
+            val fallbackLists = coroutineScope {
+                expandedTerms.take(2).flatMap { term ->
+                    listOf(
+                        async(Dispatchers.IO) { searchItunesRuAsVk(term, likedIds, limit) },
+                        async(Dispatchers.IO) { searchDeezerAsSource(term, MusicSource.VK, "vk_dz_", likedIds, limit) }
+                    )
+                }.awaitAll()
             }
             val seen = HashSet<String>()
             val merged = ArrayList<TrackItem>()
-            (ruList + dzList).forEach { tr ->
+            fallbackLists.flatten().forEach { tr ->
                 val k = normalizeDedupKey(tr)
                 if (seen.add(k)) merged.add(tr)
             }
-            merged.take(limit)
+            rankTracksForArtistQuery(merged, query, canonicalArtist).take(limit)
         }
 
     suspend fun fetchVkChart(likedIds: Set<String>): List<TrackItem> =
@@ -1761,10 +1866,43 @@ object MusicSourceRouter {
                         }
                     }
                 }
+                val vr = root.optJSONObject("videoRenderer")
+                if (vr != null) {
+                    val videoId = vr.optString("videoId")
+                    if (videoId.length == 11 && seen.add(videoId)) {
+                        val title = vr.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty().trim()
+                        val artist = vr.optJSONObject("ownerText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty()
+                            .ifBlank { vr.optJSONObject("shortBylineText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty() }
+                            .removeSuffix(" - Topic").trim()
+                        val durTxt = vr.optJSONObject("lengthText")?.optString("simpleText").orEmpty()
+                            .ifBlank { vr.optJSONObject("lengthText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text").orEmpty() }
+                        val durMs = parseDurationTextToMs(durTxt)
+                        val thumbs = vr.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                        val bestThumb = thumbs?.optJSONObject(thumbs.length() - 1)?.optString("url").orEmpty()
+                            .ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
+                        if (title.isNotBlank() && (durMs == 0L || durMs in 35_000L..660_000L)) {
+                            val tid = "yt_$videoId"
+                            out.add(
+                                TrackItem(
+                                    id = tid,
+                                    title = title,
+                                    artist = artist.ifBlank { "YouTube Music" },
+                                    albumTitle = "YouTube",
+                                    durationMs = durMs,
+                                    coverUrl = bestThumb,
+                                    thumbUrl = bestThumb,
+                                    liked = likedIds.contains(tid),
+                                    source = MusicSource.YOUTUBE,
+                                    sourceMeta = videoId
+                                )
+                            )
+                        }
+                    }
+                }
                 val keys = root.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    if (k != "musicResponsiveListItemRenderer" && k != "playlistPanelVideoRenderer") {
+                    if (k != "musicResponsiveListItemRenderer" && k != "playlistPanelVideoRenderer" && k != "videoRenderer") {
                         extractYtMusicItemsFromJson(root.opt(k), out, likedIds, seen)
                     }
                 }
@@ -1787,7 +1925,7 @@ object MusicSourceRouter {
                     put("context", JSONObject().apply {
                         put("client", JSONObject().apply {
                             put("clientName", "WEB_REMIX")
-                            put("clientVersion", "1.20250219.01.00")
+                            put("clientVersion", "1.20260101.01.00")
                             put("hl", "ru")
                             put("gl", "RU")
                         })
@@ -1797,6 +1935,31 @@ object MusicSourceRouter {
                     "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
                     payload.toString(),
                     headers = mapOf("Origin" to "https://music.youtube.com", "Referer" to "https://music.youtube.com/")
+                )
+                if (code == 200 && body.trimStart().startsWith("{")) {
+                    val out = ArrayList<TrackItem>()
+                    extractYtMusicItemsFromJson(JSONObject(body), out, likedIds, HashSet())
+                    if (out.isNotEmpty()) return@withContext out.take(limit)
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+
+            // Фолбэк на обычный поиск YouTube (WEB), если YouTube Music вернул 0
+            try {
+                val webPayload = JSONObject().apply {
+                    put("query", "$query audio")
+                    put("context", JSONObject().apply {
+                        put("client", JSONObject().apply {
+                            put("clientName", "WEB")
+                            put("clientVersion", "2.20260101.00.00")
+                            put("hl", "ru")
+                            put("gl", "RU")
+                        })
+                    })
+                }
+                val (code, body) = httpPostJson(
+                    "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+                    webPayload.toString(),
+                    headers = mapOf("Origin" to "https://www.youtube.com", "Referer" to "https://www.youtube.com/")
                 )
                 if (code == 200 && body.trimStart().startsWith("{")) {
                     val out = ArrayList<TrackItem>()
@@ -1819,7 +1982,7 @@ object MusicSourceRouter {
                     put("context", JSONObject().apply {
                         put("client", JSONObject().apply {
                             put("clientName", "WEB_REMIX")
-                            put("clientVersion", "1.20250219.01.00")
+                            put("clientVersion", "1.20260101.01.00")
                             put("hl", "ru")
                             put("gl", "RU")
                         })
@@ -1930,7 +2093,10 @@ object MusicSourceRouter {
                         )
                     )
                     if (code != 200 || !body.trimStart().startsWith("{")) continue
-                    val streamingData = JSONObject(body).optJSONObject("streamingData") ?: continue
+                    val rootJson = JSONObject(body)
+                    val playStatus = rootJson.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+                    if (playStatus.isNotBlank() && !playStatus.equals("OK", ignoreCase = true)) continue
+                    val streamingData = rootJson.optJSONObject("streamingData") ?: continue
 
                     val candidates = ArrayList<Pair<String, Int>>()
                     val adaptive = streamingData.optJSONArray("adaptiveFormats")
@@ -1943,11 +2109,11 @@ object MusicSourceRouter {
                             if (!url.startsWith("http")) continue
                             val bitrate = f.optInt("bitrate", 128_000)
                             val itag = f.optInt("itag", 0)
-                            // Предпочитаем Opus (itag 251/250/249 — реже режется PO-токеном) и AAC 140
+                            // Предпочитаем AAC 140 (универсальная совместимость MediaCodec/ExoPlayer/текстов) и Opus 251
                             val formatBonus = when {
-                                itag == 251 || mime.contains("opus") -> 45
-                                itag == 140 -> 35
-                                mime.contains("audio/mp4") -> 25
+                                itag == 140 -> 45
+                                itag == 251 || mime.contains("opus") -> 40
+                                mime.contains("audio/mp4") -> 28
                                 else -> 15
                             }
                             val diffPenalty = kotlin.math.abs(bitrate - targetBitrate) / 1000
@@ -2283,7 +2449,7 @@ object MusicSourceRouter {
                     put("context", JSONObject().apply {
                         put("client", JSONObject().apply {
                             put("clientName", "WEB_REMIX")
-                            put("clientVersion", "1.20250219.01.00")
+                            put("clientVersion", "1.20260101.01.00")
                             put("hl", "ru")
                             put("gl", "RU")
                         })
@@ -2898,12 +3064,15 @@ object MusicSourceRouter {
                     } else null
                 }
                 MusicSource.SOUNDCLOUD -> {
+                    val isSnipOnly = track.sourceMeta.startsWith("SNIP::")
                     val u = withTimeoutOrNull(6_000L) { resolveSoundCloudStream(track, prewarm = prewarm) }
-                    recordSourceOutcome(MusicSource.SOUNDCLOUD, !u.isNullOrBlank())
+                    if (!isSnipOnly) {
+                        recordSourceOutcome(MusicSource.SOUNDCLOUD, !u.isNullOrBlank())
+                    }
                     u
                 }
                 MusicSource.YOUTUBE -> {
-                    val u = withTimeoutOrNull(6_000L) {
+                    val u = withTimeoutOrNull(9_000L) {
                         resolveYouTubeStream(track.sourceMeta.ifBlank { track.id }, quality, prewarm = prewarm)
                     }
                     recordSourceOutcome(MusicSource.YOUTUBE, !u.isNullOrBlank())
@@ -2930,7 +3099,7 @@ object MusicSourceRouter {
         // 2а. Если есть авторизованный Яндекс Плюс — он самый быстрый и точный источник 320 kbps MP3
         if (yandexToken.isNotBlank() && track.source != MusicSource.YANDEX) {
             val ymMatches = YandexMusicApi.searchAll(yandexToken, fallbackQuery, emptySet()).tracks
-            val bestYm = pickBestMatchingCandidate(track, ymMatches)
+            val bestYm = pickBestMatchingCandidate(track, ymMatches, minScore = 135)
             if (bestYm != null) {
                 val ymUrl = YandexMusicApi.resolveDirectStreamUrl(yandexToken, bestYm.id, quality)
                 if (!ymUrl.isNullOrBlank()) {
@@ -2958,14 +3127,17 @@ object MusicSourceRouter {
             ytJob.await() to scJob.await()
         }
 
-        val bestOpenCandidates = (ytCandidates + scCandidates)
-            .sortedByDescending { scoreFallbackCandidate(track, it) }
+        val scoredOpen = (ytCandidates + scCandidates).map { it to scoreFallbackCandidate(track, it) }
+        val strongOpen = scoredOpen.filter { it.second >= 115 }
+        val bestOpenCandidates = (if (strongOpen.isNotEmpty()) strongOpen else scoredOpen.filter { it.second >= 70 })
+            .sortedByDescending { it.second }
+            .map { it.first }
             .take(3)
 
         for (cand in bestOpenCandidates) {
             val url = when (cand.source) {
                 MusicSource.YOUTUBE -> {
-                    val u = withTimeoutOrNull(5_000L) {
+                    val u = withTimeoutOrNull(7_500L) {
                         resolveYouTubeStream(cand.sourceMeta.ifBlank { cand.id }, quality, prewarm = prewarm)
                     }
                     recordSourceOutcome(MusicSource.YOUTUBE, !u.isNullOrBlank())
@@ -2997,9 +3169,14 @@ object MusicSourceRouter {
         null
     }
 
-    private fun pickBestMatchingCandidate(target: TrackItem, candidates: List<TrackItem>): TrackItem? {
+    internal fun pickBestMatchingCandidate(
+        target: TrackItem,
+        candidates: List<TrackItem>,
+        minScore: Int = 135
+    ): TrackItem? {
         if (candidates.isEmpty()) return null
-        return candidates.maxByOrNull { scoreFallbackCandidate(target, it) }
+        val best = candidates.map { it to scoreFallbackCandidate(target, it) }.maxByOrNull { it.second } ?: return null
+        return if (best.second >= minScore) best.first else null
     }
 
     private fun scoreFallbackCandidate(target: TrackItem, cand: TrackItem): Int {

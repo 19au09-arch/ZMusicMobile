@@ -201,4 +201,100 @@ class AudioWaveformLyricsAlignerTest {
         val firstVocal = (aligned ?: emptyList()).first { !it.isInstrumental }
         assertTrue("Expected gentle verse start <= 4.0s, got ${firstVocal.timeSec}", firstVocal.timeSec <= 4.0f)
     }
+
+    @Test
+    fun alreadyRescaledUltraSlowIsNotDoubleStretched() {
+        val frames = 1400 // 140.0s @ 10 Hz
+        val mid = FloatArray(frames)
+        val side = FloatArray(frames)
+        val bass = FloatArray(frames)
+        for (i in 0 until frames) {
+            val t = i * 0.1f
+            bass[i] = 1800f
+            side[i] = 350f
+            // Real vocals already at 10.0s..60.0s matching already-rescaled LRC
+            mid[i] = if (t in 10.0f..60.0f) 3400f else 180f
+        }
+        val profile = AudioWaveformLyricsAligner.buildNormalizedVocalCurve(mid, side, bass, hasStereoSide = true)
+        val rescaledLines = (0 until 12).map { idx ->
+            LyricLine(10.0f + idx * 4.0f, "Ultra slow line $idx")
+        }
+        val tempoProfile = YandexMusicApi.detectLyricsTempoProfile("Say My Name (Ultra Slowed)")
+        val aligned = AudioWaveformLyricsAligner.alignSyncedLyricsToProfile(
+            lines = rescaledLines,
+            profile = profile,
+            tempoProfile = tempoProfile,
+            alreadyRescaled = true
+        )
+        // Either untouched (null) or barely adjusted without double-stretching!
+        if (aligned != null) {
+            val vocals = aligned.filter { !it.isInstrumental }
+            assertEquals(12, vocals.size)
+            val pace = (vocals.last().timeSec - vocals.first().timeSec) / 11f
+            assertTrue("Expected pace near 4.0s (no double-stretch), got $pace", pace in 3.3f..4.7f)
+            assertTrue("Expected start near 10.0s, got ${vocals.first().timeSec}", vocals.first().timeSec in 8.0f..12.0f)
+        }
+    }
+
+    @Test
+    fun normalTrackWithAccurateLrcRemainsUntouchedAndShiftsRigidlyWhenOffset() {
+        val frames = 900 // 90.0s @ 10 Hz
+        val mid = FloatArray(frames)
+        val side = FloatArray(frames)
+        val bass = FloatArray(frames)
+        for (i in 0 until frames) {
+            val t = i * 0.1f
+            bass[i] = 1400f
+            side[i] = 350f
+            mid[i] = if (t in 8.0f..38.0f) 3300f else 160f
+        }
+        val profile = AudioWaveformLyricsAligner.buildNormalizedVocalCurve(mid, side, bass, hasStereoSide = true)
+        val normalProfile = YandexMusicApi.detectLyricsTempoProfile("Normal Indie Song")
+
+        // Already accurately aligned -> must return null (do NOT touch!)
+        val accurateLines = (0 until 10).map { idx -> LyricLine(8.0f + idx * 3.0f, "Accurate line $idx") }
+        val untouched = AudioWaveformLyricsAligner.alignSyncedLyricsToProfile(accurateLines, profile, normalProfile)
+        assertEquals("Accurate normal LRC should remain untouched", null, untouched)
+
+        // Shifted 3.0s too early -> rigid shift +3.0s preserving exact 3.0s spacing!
+        val earlyLines = (0 until 10).map { idx -> LyricLine(5.0f + idx * 3.0f, "Early line $idx") }
+        val shifted = AudioWaveformLyricsAligner.alignSyncedLyricsToProfile(earlyLines, profile, normalProfile)
+        assertNotNull("Expected rigid shift for 3s early normal track", shifted)
+        val sVocals = (shifted ?: emptyList()).filter { !it.isInstrumental }
+        assertEquals(10, sVocals.size)
+        assertTrue("Expected first line shifted near 8.0s, got ${sVocals.first().timeSec}", sVocals.first().timeSec in 7.2f..8.8f)
+        val avgGap = (sVocals.last().timeSec - sVocals.first().timeSec) / 9f
+        assertEquals("Normal track inter-line rhythm must stay rigid at 3.0s", 3.0f, avgGap, 0.05f)
+    }
+
+    @Test
+    fun linearSlowedTrackAlignsRigidlyAcrossAllVersesWithoutStanzaJumps() {
+        val frames = 1200 // 120.0s @ 10 Hz
+        val mid = FloatArray(frames)
+        val side = FloatArray(frames)
+        val bass = FloatArray(frames)
+        for (i in 0 until frames) {
+            val t = i * 0.1f
+            bass[i] = 1600f
+            side[i] = 350f
+            // Constant 1.25x slowdown: vocals run steadily 10.0..60.0s (16 lines * 3.125s = 50s)
+            mid[i] = if (t in 10.0f..60.0f) 3400f else 170f
+        }
+        val profile = AudioWaveformLyricsAligner.buildNormalizedVocalCurve(mid, side, bass, hasStereoSide = true)
+        val origLines = (0 until 16).map { idx ->
+            LyricLine(8.0f + idx * 2.5f, "Verse line $idx")
+        }
+        val slowedProfile = YandexMusicApi.detectLyricsTempoProfile("Night Drive (Slowed)")
+        val aligned = AudioWaveformLyricsAligner.alignSyncedLyricsToProfile(origLines, profile, slowedProfile)
+        assertNotNull(aligned)
+        val vocals = (aligned ?: emptyList()).filter { !it.isInstrumental }
+        assertEquals(16, vocals.size)
+        assertTrue("Expected start near 10.0s, got ${vocals.first().timeSec}", vocals.first().timeSec in 8.5f..11.5f)
+        // Verify uniform inter-line gaps (no artificial 8- or 10-line stanza jump!)
+        val gaps = (1 until vocals.size).map { vocals[it].timeSec - vocals[it - 1].timeSec }
+        val minGap = gaps.minOrNull() ?: 0f
+        val maxGap = gaps.maxOrNull() ?: 0f
+        assertTrue("Expected uniform rigid spacing without jumps, got min=$minGap max=$maxGap", (maxGap - minGap) < 0.25f)
+        assertTrue("Expected stretched pace near 3.125s, got $minGap", minGap in 2.75f..3.55f)
+    }
 }

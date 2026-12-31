@@ -1653,8 +1653,9 @@ private fun PlayerKaraokeBox(
                     }
                 }
             } else {
+                val introRemSec = if (inIntro) firstVocal.timeSec - effSec else 0f
                 AnimatedVisibility(
-                    visible = inIntro && firstVocal != null && (firstVocal.timeSec - effSec) >= 3.0f,
+                    visible = introRemSec >= 3.0f,
                     enter = expandVertically() + fadeIn(tween(260, easing = VelvetOpenEase)),
                     exit = shrinkVertically() + fadeOut(tween(220, easing = VelvetCloseEase))
                 ) {

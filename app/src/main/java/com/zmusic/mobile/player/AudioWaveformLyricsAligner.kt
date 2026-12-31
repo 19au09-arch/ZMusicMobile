@@ -38,9 +38,27 @@ import kotlin.math.sqrt
  */
 object AudioWaveformLyricsAligner {
 
-    const val WAVEFORM_ALIGNED_TAG = "[re:zmusic-waveform-v2]"
+    const val WAVEFORM_ALIGNED_TAG = "[re:zmusic-waveform-v3]"
     const val RESCALED_LRC_TAG = "[re:zmusic-rescaled]"
+    const val EXACT_LRC_TAG = "[re:zmusic-exact-lrc]"
     const val PLAIN_AUTOSYNC_TAG = "[re:zmusic-plain-autosync]"
+
+    internal fun isLyricsStatusText(text: String): Boolean {
+        if (text.isBlank()) return true
+        val low = text.lowercase(Locale.ROOT)
+        return low.contains("загрузка текста") ||
+            low.contains("выберите трек") ||
+            low.contains("недоступен") ||
+            low.contains("не найден") ||
+            low.contains("мэшап:") ||
+            low.contains("нет в базе") ||
+            low.contains("ии-текст") ||
+            low.contains("не удалось") ||
+            low.contains("не обнаружен") ||
+            low.contains("требует android") ||
+            low.contains("speech services") ||
+            low.trim() == "отменено"
+    }
 
     internal class AudioVocalProfile(
         val vocalProb: FloatArray,
@@ -131,15 +149,12 @@ object AudioWaveformLyricsAligner {
     }
 
     fun shouldAutoAlign(track: TrackItem, rawLyrics: String): Boolean {
-        if (track.isDemo || rawLyrics.isBlank()) return false
+        if (track.isDemo || isLyricsStatusText(rawLyrics)) return false
         if (rawLyrics.contains(WAVEFORM_ALIGNED_TAG, ignoreCase = true)) return false
         if (YandexMusicApi.isMashupTrack(track.title, track.artist)) return false
-        val low = rawLyrics.lowercase(Locale.ROOT)
-        if (low.contains("загрузка текста") || low.contains("недоступен") || low.contains("не найден") ||
-            low.contains("мэшап") || low.contains("ии-текст")
-        ) return false
         if (rawLyrics.contains(PLAIN_AUTOSYNC_TAG, ignoreCase = true) ||
-            rawLyrics.contains(RESCALED_LRC_TAG, ignoreCase = true)
+            rawLyrics.contains(RESCALED_LRC_TAG, ignoreCase = true) ||
+            rawLyrics.contains(EXACT_LRC_TAG, ignoreCase = true)
         ) {
             return true
         }
@@ -248,32 +263,247 @@ object AudioWaveformLyricsAligner {
         return (after - before).coerceIn(-1f, 1f)
     }
 
-    private fun computeLinesVocalHitScore(
-        lines: List<LyricLine>,
+    private data class LineEvalResult(
+        val score: Float,
+        val hit: Float
+    )
+
+    private fun evaluateLineAlignment(
+        candidateLines: List<LyricLine>,
         pref: DoubleArray,
         frameSec: Float,
         durationSec: Float
-    ): Float {
-        val vocal = lines.filter { !it.isInstrumental && it.timeSec in 0f..(durationSec - 0.5f) }
-        if (vocal.isEmpty()) return 0f
-        var sum = 0f
+    ): LineEvalResult {
+        val vocal = candidateLines.filter { !it.isInstrumental && it.text.isNotBlank() && it.timeSec in 0f..(durationSec - 0.5f) }
+        if (vocal.isEmpty()) return LineEvalResult(Float.NEGATIVE_INFINITY, 0f)
+
+        var totalW = 0f
+        var hitSum = 0f
+        var silencePenalty = 0f
+        var onsetSum = 0f
+        var onsetCount = 0
         for (i in vocal.indices) {
             val s = vocal[i].timeSec
+            val prev = if (i > 0) vocal[i - 1].timeSec else -99f
             val next = if (i + 1 < vocal.size) vocal[i + 1].timeSec else s + 2.8f
-            val e = min(durationSec, s + (next - s).coerceIn(1.2f, 3.8f))
-            sum += meanInterval(pref, frameSec, s, e)
+            val span = (next - s).coerceIn(1.2f, 3.8f)
+            val e = min(durationSec, s + span)
+            val w = (e - s).coerceAtLeast(0.5f)
+            val v = meanInterval(pref, frameSec, s, e)
+            totalW += w
+            hitSum += v * w
+            if (v < 0.25f) {
+                silencePenalty += (0.25f - v) * w
+            }
+            if (i == 0 || (s - prev) >= 3.2f) {
+                onsetSum += onsetStrength(pref, frameSec, s)
+                onsetCount++
+            }
         }
-        return sum / vocal.size
+        val meanHit = hitSum / totalW.coerceAtLeast(1f)
+        val meanLeak = silencePenalty / totalW.coerceAtLeast(1f)
+        val meanOnset = if (onsetCount > 0) onsetSum / onsetCount else 0f
+
+        // Небольшой штраф, если первая строка поставлена поверх чистого вступления или после уже идущего вокала
+        val firstS = vocal.first().timeSec
+        val introPenalty = if (firstS >= 1.5f) {
+            val preVocal = meanInterval(pref, frameSec, 0f, firstS)
+            max(0f, preVocal - 0.28f) * min(firstS, 15f) * 0.03f
+        } else 0f
+
+        val score = meanHit - 0.65f * meanLeak + 0.14f * meanOnset - introPenalty
+        return LineEvalResult(score, meanHit)
+    }
+
+    private fun buildShiftedLines(
+        origLines: List<LyricLine>,
+        shiftSec: Float,
+        trackDur: Float
+    ): List<LyricLine> {
+        val out = ArrayList<LyricLine>(origLines.size)
+        for (line in origLines) {
+            if (line.timeSec < 0f) continue
+            val t = line.timeSec + shiftSec
+            if (t in 0f..(trackDur - 0.3f)) {
+                out.add(LyricLine(timeSec = t, text = line.text, isInstrumental = line.isInstrumental))
+            }
+        }
+        return out
+    }
+
+    private fun buildAffineLines(
+        vocal: List<LyricLine>,
+        t0: Float,
+        alpha: Float,
+        s0: Float,
+        trackDur: Float
+    ): List<LyricLine> {
+        val out = ArrayList<LyricLine>(vocal.size + 4)
+        var lastT = -1f
+        var lastEstEnd = -1f
+        for (i in vocal.indices) {
+            val t = s0 + (vocal[i].timeSec - t0) * alpha
+            if (t < 0f) continue
+            if (t > trackDur - 0.35f) break
+            if (lastT >= 0f && (t - lastEstEnd) >= 5.0f) {
+                out.add(
+                    LyricLine(
+                        timeSec = (lastEstEnd + 0.5f).coerceAtMost(t - 0.8f),
+                        text = "♪",
+                        isInstrumental = true
+                    )
+                )
+            }
+            out.add(LyricLine(timeSec = t, text = vocal[i].text, isInstrumental = false))
+            lastT = t
+            val nextRawGap = if (i + 1 < vocal.size) (vocal[i + 1].timeSec - vocal[i].timeSec) * alpha else 2.8f
+            val estDur = nextRawGap.coerceIn(1.2f, 4.2f)
+            lastEstEnd = t + estDur
+        }
+        return out
+    }
+
+    private fun runRigidShiftOnly(
+        lines: List<LyricLine>,
+        pref: DoubleArray,
+        frameSec: Float,
+        trackDur: Float
+    ): List<LyricLine>? {
+        val origEval = evaluateLineAlignment(lines, pref, frameSec, trackDur)
+        val origFitCount = lines.count { !it.isInstrumental && it.timeSec in 0f..(trackDur - 0.5f) }
+        if (origFitCount < 3) return null
+
+        var bestShift = 0f
+        var bestEval = origEval
+        var s = -10.0f
+        while (s <= 10.001f) {
+            if (abs(s) >= 0.45f) {
+                val cand = buildShiftedLines(lines, s, trackDur)
+                val fitCount = cand.count { !it.isInstrumental }
+                if (fitCount >= max(3, (origFitCount * 0.75f).toInt())) {
+                    val ev = evaluateLineAlignment(cand, pref, frameSec, trackDur)
+                    if (ev.score > bestEval.score) {
+                        bestEval = ev
+                        bestShift = s
+                    }
+                }
+            }
+            s += 0.20f
+        }
+        if (abs(bestShift) < 0.45f) return null
+
+        // Точная доводка сдвига шагом 0.05с
+        val lo = (bestShift - 0.25f).coerceAtLeast(-10.0f)
+        val hi = (bestShift + 0.25f).coerceAtMost(10.0f)
+        var rShift = lo
+        var refinedShift = bestShift
+        var refinedEval = bestEval
+        while (rShift <= hi + 0.001f) {
+            val cand = buildShiftedLines(lines, rShift, trackDur)
+            val fitCount = cand.count { !it.isInstrumental }
+            if (fitCount >= max(3, (origFitCount * 0.75f).toInt())) {
+                val ev = evaluateLineAlignment(cand, pref, frameSec, trackDur)
+                if (ev.score > refinedEval.score) {
+                    refinedEval = ev
+                    refinedShift = rShift
+                }
+            }
+            rShift += 0.05f
+        }
+
+        if (abs(refinedShift) >= 0.45f &&
+            refinedEval.score >= origEval.score + 0.08f &&
+            refinedEval.hit >= origEval.hit + 0.06f
+        ) {
+            return buildShiftedLines(lines, refinedShift, trackDur).sortedBy { it.timeSec }
+        }
+        return null
+    }
+
+    private fun runRigidAffineSearch(
+        vocal: List<LyricLine>,
+        pref: DoubleArray,
+        frameSec: Float,
+        trackDur: Float,
+        minAlpha: Float,
+        maxAlpha: Float,
+        priorAlpha: Float
+    ): Pair<List<LyricLine>, LineEvalResult>? {
+        if (vocal.size < 4) return null
+        val t0 = vocal.first().timeSec
+        val maxS0 = min(45f, trackDur * 0.40f)
+        var bestAlpha = priorAlpha.coerceIn(minAlpha, maxAlpha)
+        var bestS0 = (t0 * bestAlpha).coerceIn(0f, maxS0)
+        var bestObj = Float.NEGATIVE_INFINITY
+        var bestLines = emptyList<LyricLine>()
+        var bestEval = LineEvalResult(Float.NEGATIVE_INFINITY, 0f)
+
+        var alpha = minAlpha
+        while (alpha <= maxAlpha + 0.001f) {
+            val priorPenalty = 0.045f * abs(ln((alpha / priorAlpha).coerceIn(0.25f, 4.0f)))
+            var s0 = 0f
+            while (s0 <= maxS0 + 0.001f) {
+                val cand = buildAffineLines(vocal, t0, alpha, s0, trackDur)
+                val vCount = cand.count { !it.isInstrumental }
+                if (vCount >= 4) {
+                    val ev = evaluateLineAlignment(cand, pref, frameSec, trackDur)
+                    val covRatio = vCount.toFloat() / vocal.size.toFloat()
+                    val obj = ev.score - priorPenalty + covRatio * 0.06f
+                    if (obj > bestObj) {
+                        bestObj = obj
+                        bestAlpha = alpha
+                        bestS0 = s0
+                        bestLines = cand
+                        bestEval = ev
+                    }
+                }
+                s0 += 0.30f
+            }
+            alpha += 0.02f
+        }
+        if (bestLines.isEmpty()) return null
+
+        // Точная доводка (alpha ± 0.02 шагом 0.005, s0 ± 0.30 шагом 0.05)
+        val aLo = (bestAlpha - 0.02f).coerceAtLeast(minAlpha)
+        val aHi = (bestAlpha + 0.02f).coerceAtMost(maxAlpha)
+        val sLo = (bestS0 - 0.30f).coerceAtLeast(0f)
+        val sHi = (bestS0 + 0.30f).coerceAtMost(maxS0)
+        var rAlpha = aLo
+        while (rAlpha <= aHi + 0.0001f) {
+            val priorPenalty = 0.045f * abs(ln((rAlpha / priorAlpha).coerceIn(0.25f, 4.0f)))
+            var rS0 = sLo
+            while (rS0 <= sHi + 0.001f) {
+                val cand = buildAffineLines(vocal, t0, rAlpha, rS0, trackDur)
+                val vCount = cand.count { !it.isInstrumental }
+                if (vCount >= 4) {
+                    val ev = evaluateLineAlignment(cand, pref, frameSec, trackDur)
+                    val covRatio = vCount.toFloat() / vocal.size.toFloat()
+                    val obj = ev.score - priorPenalty + covRatio * 0.06f
+                    if (obj > bestObj) {
+                        bestObj = obj
+                        bestLines = cand
+                        bestEval = ev
+                    }
+                }
+                rS0 += 0.05f
+            }
+            rAlpha += 0.005f
+        }
+
+        return if (bestLines.isNotEmpty()) bestLines.sortedBy { it.timeSec } to bestEval else null
     }
 
     /**
-     * Совместный ДП-алгоритм подбора темпа вокала (α) и эластичных пауз/дропов между куплетами.
-     * Работает на чистых массивах без Android-зависимостей (покрыто JVM-тестами).
+     * Выравнивание LRC по реальной огибающей вокала:
+     * - Обычные треки: ТОЛЬКО жёсткий сдвиг ±10с (никогда не растягивает темп и не режет куплеты).
+     * - Модифицированные/клубные/alreadyRescaled: сначала глобальное аффинное выравнивание (сохраняет ритм),
+     *   затем эластичный ДП по реальным строфам (только при реальных дропах/паузах), и выбор лучшего с порогом качества.
      */
     internal fun alignSyncedLyricsToProfile(
         lines: List<LyricLine>,
         profile: AudioVocalProfile,
-        tempoProfile: YandexMusicApi.LyricsTempoProfile
+        tempoProfile: YandexMusicApi.LyricsTempoProfile,
+        alreadyRescaled: Boolean = false
     ): List<LyricLine>? {
         val nFrames = profile.vocalProb.size
         if (nFrames < 200 || profile.durationSec < 20f || profile.dynamicContrast < 0.22f) return null
@@ -286,7 +516,28 @@ object AudioWaveformLyricsAligner {
         }
         if (vocalIndices.size < 4) return null
 
+        val pref = buildPrefixSum(profile.vocalProb)
+        val trackDur = profile.durationSec
+        val isModified = tempoProfile.kind != YandexMusicApi.LyricsTempoKind.NORMAL || tempoProfile.hasClubIntro
+
+        // Путь 1: обычный трек без модификации темпа — ТОЛЬКО жёсткий сдвиг ±10с
+        if (!isModified && !alreadyRescaled) {
+            return runRigidShiftOnly(lines, pref, profile.frameSec, trackDur)
+        }
+
+        // Путь 2: ремиксы, slowed/ultra-slow/sped-up, клубные интро или уже отмасштабированный LRC
         val vocal = vocalIndices.map { lines[it] }
+        val priorAlpha = if (alreadyRescaled) {
+            1.0f
+        } else {
+            (1.0 / tempoProfile.kind.defaultSpeedRatio).toFloat().coerceIn(0.68f, 1.96f)
+        }
+        val minAlpha = if (alreadyRescaled) 0.78f else 0.68f
+        val maxAlpha = if (alreadyRescaled) 1.28f else 1.96f
+
+        val origEval = evaluateLineAlignment(lines, pref, profile.frameSec, trackDur)
+        val affineResult = runRigidAffineSearch(vocal, pref, profile.frameSec, trackDur, minAlpha, maxAlpha, priorAlpha)
+
         val estDur = FloatArray(vocal.size) { i ->
             val nextGap = if (i + 1 < vocal.size) vocal[i + 1].timeSec - vocal[i].timeSec else 99f
             if (nextGap in 0.4f..4.5f) {
@@ -296,6 +547,7 @@ object AudioWaveformLyricsAligner {
             }
         }
 
+        // Режем ТОЛЬКО по настоящим инструментальным маркерам и паузам (без искусственного деления по 8–10 строк!)
         val stanzas = ArrayList<Stanza>()
         var sStart = 0
         for (i in 1 until vocal.size) {
@@ -303,13 +555,8 @@ object AudioWaveformLyricsAligner {
             val curOrigIdx = vocalIndices[i]
             val hadInstrumentalBetween = (prevOrigIdx + 1 until curOrigIdx).any { lines[it].isInstrumental }
             val lineGap = vocal[i].timeSec - vocal[i - 1].timeSec
-            val curCount = i - sStart
-            val splitThreshold = max(3.3f, estDur[i - 1] * 1.75f)
-            val shouldSplit = hadInstrumentalBetween ||
-                lineGap >= splitThreshold ||
-                (curCount >= 8 && lineGap >= 2.0f) ||
-                curCount >= 10
-            if (shouldSplit) {
+            val splitThreshold = max(3.6f, estDur[i - 1] * 1.85f)
+            if (hadInstrumentalBetween || lineGap >= splitThreshold) {
                 val lastIdx = i - 1
                 val startSec = vocal[sStart].timeSec
                 val spanSec = ((vocal[lastIdx].timeSec - startSec) + estDur[lastIdx]).coerceAtLeast(1.8f)
@@ -338,10 +585,53 @@ object AudioWaveformLyricsAligner {
             stanzas.add(Stanza(sStart, lastIdx, startSec, spanSec, gapBefore))
         }
 
-        val pref = buildPrefixSum(profile.vocalProb)
+        val dpResult: Pair<List<LyricLine>, LineEvalResult>? = if (stanzas.size >= 2) {
+            runStanzaElasticDp(
+                vocal = vocal,
+                stanzas = stanzas,
+                pref = pref,
+                profile = profile,
+                tempoProfile = tempoProfile,
+                minAlpha = minAlpha,
+                maxAlpha = maxAlpha,
+                priorAlpha = priorAlpha,
+                alreadyRescaled = alreadyRescaled
+            )
+        } else null
+
+        val chosen: Pair<List<LyricLine>, LineEvalResult>? = when {
+            dpResult != null && affineResult != null -> {
+                if (dpResult.second.score >= affineResult.second.score + 0.055f) dpResult else affineResult
+            }
+            dpResult != null -> dpResult
+            else -> affineResult
+        }
+
+        val best = chosen ?: return null
+        return if (alreadyRescaled) {
+            if (best.second.score >= origEval.score + 0.04f && best.second.hit >= origEval.hit + 0.03f) {
+                best.first
+            } else null
+        } else {
+            if (best.second.score >= origEval.score + 0.02f || (origEval.hit < 0.35f && best.second.hit > origEval.hit + 0.05f)) {
+                best.first
+            } else null
+        }
+    }
+
+    private fun runStanzaElasticDp(
+        vocal: List<LyricLine>,
+        stanzas: List<Stanza>,
+        pref: DoubleArray,
+        profile: AudioVocalProfile,
+        tempoProfile: YandexMusicApi.LyricsTempoProfile,
+        minAlpha: Float,
+        maxAlpha: Float,
+        priorAlpha: Float,
+        alreadyRescaled: Boolean
+    ): Pair<List<LyricLine>, LineEvalResult>? {
         val gridStep = 0.30f
         val maxGrid = ((profile.durationSec / gridStep).toInt()).coerceAtLeast(2)
-        val priorAlpha = (1.0 / tempoProfile.kind.defaultSpeedRatio).toFloat().coerceIn(0.68f, 1.96f)
         val trackDur = profile.durationSec
         val mTotal = stanzas.size
 
@@ -350,17 +640,14 @@ object AudioWaveformLyricsAligner {
         var bestStarts = FloatArray(0)
         var bestCount = 0
 
-        val minAlpha = 0.68f
-        val maxAlpha = 1.96f
         val stepAlpha = 0.04f
-        val numAlphas = (((maxAlpha - minAlpha) / stepAlpha).roundToInt())
+        val numAlphas = (((maxAlpha - minAlpha) / stepAlpha).roundToInt()).coerceAtLeast(1)
 
         for (aIdx in 0..numAlphas) {
             val alpha = minAlpha + aIdx * stepAlpha
             val durs = FloatArray(mTotal) { (stanzas[it].origSpanSec * alpha).coerceAtLeast(1.2f) }
             val expGaps = FloatArray(mTotal) { stanzas[it].origGapBeforeSec * alpha }
 
-            // Сколько первых строф реально помещается в длительность трека (поддержка урезанных ремиксов)
             var fitCount = 0
             var minAccum = 0f
             for (m in 0 until mTotal) {
@@ -383,13 +670,12 @@ object AudioWaveformLyricsAligner {
             val dp = Array(fitCount) { FloatArray(maxGrid) { Float.NEGATIVE_INFINITY } }
             val back = Array(fitCount) { IntArray(maxGrid) { -1 } }
 
-            // Инициализация первой строфы m = 0 (поиск входа вокала без ложного удлинения вступления!)
             val d0 = durs[0]
             val maxS0 = min(60f, (trackDur - suffixMin[0]).coerceAtLeast(0f))
             val maxG0 = ((maxS0 / gridStep).toInt()).coerceIn(0, maxGrid - 1)
             val expIntro = stanzas[0].origStartSec * alpha
-            val introPenaltyWeight = if (tempoProfile.kind == YandexMusicApi.LyricsTempoKind.NORMAL && !tempoProfile.hasClubIntro) {
-                0.25f
+            val introPenaltyWeight = if (alreadyRescaled || (tempoProfile.kind == YandexMusicApi.LyricsTempoKind.NORMAL && !tempoProfile.hasClubIntro)) {
+                0.18f
             } else {
                 0.025f
             }
@@ -403,7 +689,6 @@ object AudioWaveformLyricsAligner {
                 dp[0][g] = vMean * d0 + 0.55f * introBalance + onset * 1.8f - introAnchorPenalty
             }
 
-            // Переходы m - 1 -> m с эластичными паузами на инструментальных дропах
             for (m in 1 until fitCount) {
                 val dPrev = durs[m - 1]
                 val dCur = durs[m]
@@ -435,7 +720,7 @@ object AudioWaveformLyricsAligner {
                         val pauseBonus = if (actGap >= 2.0f) {
                             (0.26f - gapVocal) * min(actGap, 24f) * 0.34f
                         } else 0f
-                        val gapElasticPenalty = abs(actGap - expGap) * (0.045f + 0.22f * gapVocal)
+                        val gapElasticPenalty = abs(actGap - expGap) * (0.065f + 0.26f * gapVocal)
                         val cand = prevScore + pauseBonus - gapElasticPenalty
                         if (cand > bestVal) {
                             bestVal = cand
@@ -452,7 +737,6 @@ object AudioWaveformLyricsAligner {
                 }
             }
 
-            // Оцениваем лучшее число строф (отбрасываем хвостовые строфы, попавшие в инструментальный аутро)
             for (k in fitCount downTo 1) {
                 var bestEndG = -1
                 var bestEndScore = Float.NEGATIVE_INFINITY
@@ -480,7 +764,6 @@ object AudioWaveformLyricsAligner {
                 }
                 if (!valid) continue
 
-                // Проверяем качество попадания хвостовой строфы
                 val tailMean = meanInterval(pref, profile.frameSec, starts[k - 1], starts[k - 1] + durs[k - 1])
                 if (k > 1 && tailMean < 0.26f) continue
 
@@ -499,8 +782,6 @@ object AudioWaveformLyricsAligner {
                     if (vMean >= 0.42f) {
                         strongCoverage++
                     }
-
-                    // Если α слишком маленький, реальный вокал «вытекает» сразу до/после строфы!
                     val prevBound = if (m > 0) starts[m - 1] + durs[m - 1] else max(0f, sM - 6.0f)
                     val nextBound = if (m + 1 < k) starts[m + 1] else min(trackDur, eM + 6.0f)
                     val preStart = max(prevBound, sM - min(6.0f, dM * 0.65f))
@@ -535,7 +816,6 @@ object AudioWaveformLyricsAligner {
 
         if (bestCount == 0 || bestStarts.isEmpty()) return null
 
-        // Точная доводка старта каждой строфы на шаге 0.10 с в окне ±0.40 с
         val refinedStarts = bestStarts.copyOf()
         for (m in 0 until bestCount) {
             val d = (stanzas[m].origSpanSec * bestAlpha).coerceAtLeast(1.2f)
@@ -563,7 +843,7 @@ object AudioWaveformLyricsAligner {
             refinedStarts[m] = bestLocalS
         }
 
-        val aligned = ArrayList<LyricLine>(lines.size + bestCount)
+        val aligned = ArrayList<LyricLine>(vocal.size + bestCount)
         for (m in 0 until bestCount) {
             val st = stanzas[m]
             val stStart = refinedStarts[m]
@@ -589,15 +869,8 @@ object AudioWaveformLyricsAligner {
         }
 
         if (aligned.count { !it.isInstrumental } < 3) return null
-
-        val origHit = computeLinesVocalHitScore(lines, pref, profile.frameSec, trackDur)
-        val alignedHit = computeLinesVocalHitScore(aligned, pref, profile.frameSec, trackDur)
-        val isModified = tempoProfile.kind != YandexMusicApi.LyricsTempoKind.NORMAL || tempoProfile.hasClubIntro
-        return if (isModified || (origHit < 0.28f && alignedHit >= origHit + 0.12f)) {
-            aligned.sortedBy { it.timeSec }
-        } else {
-            null
-        }
+        val sorted = aligned.sortedBy { it.timeSec }
+        return sorted to evaluateLineAlignment(sorted, pref, profile.frameSec, trackDur)
     }
 
     /**
@@ -756,8 +1029,10 @@ object AudioWaveformLyricsAligner {
             val profile = profileRaw ?: return@withContext null
 
             val tempoProfile = YandexMusicApi.detectLyricsTempoProfile(track.title, track.artist)
+            val alreadyRescaled = rawLyrics.contains(RESCALED_LRC_TAG, ignoreCase = true) ||
+                rawLyrics.contains(EXACT_LRC_TAG, ignoreCase = true)
             val alignedLines = if (wasOriginallySynced && parsedSnapshot.size >= 4) {
-                alignSyncedLyricsToProfile(parsedSnapshot, profile, tempoProfile)
+                alignSyncedLyricsToProfile(parsedSnapshot, profile, tempoProfile, alreadyRescaled = alreadyRescaled)
             } else {
                 val cleanPlain = rawLyrics
                     .replace(Regex("""\[[^\]]*]"""), "")

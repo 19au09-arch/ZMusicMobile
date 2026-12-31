@@ -158,9 +158,9 @@ object YandexMusicApi {
             appContextRef = appContext.applicationContext
         }
         coverDiskDir = File(cacheRoot, "covers_disk").apply { mkdirs() }
-        lyricsDiskDir = File(cacheRoot, "lyrics_cache_v3").apply { mkdirs() }
+        lyricsDiskDir = File(cacheRoot, "lyrics_cache_v4").apply { mkdirs() }
         try {
-            for (oldName in listOf("lyrics_cache_v1", "lyrics_cache_v2")) {
+            for (oldName in listOf("lyrics_cache_v1", "lyrics_cache_v2", "lyrics_cache_v3")) {
                 val legacyDir = File(cacheRoot, oldName)
                 if (legacyDir.exists()) {
                     legacyDir.listFiles()?.forEach { it.delete() }
@@ -1992,6 +1992,19 @@ object YandexMusicApi {
     )
     private val mashupSeparatorRegex = Regex("""(?iu)\s+(?:vs\.?|/|×|\+)\s+|\s+x\s+""")
     private val alphaCharsRegex = Regex("""\p{L}""")
+    private val mashupModifierTokens = setOf(
+        "reverb", "реверб", "slowed", "slow", "слоу", "sped", "speed", "up",
+        "nightcore", "найткор", "daycore", "bass", "boost", "boosted", "басс",
+        "remix", "ремикс", "edit", "version", "ver", "tiktok", "tik", "tok",
+        "prod", "8d", "loop", "clean", "explicit", "extended", "intro", "outro",
+        "ultra", "super", "mega", "very", "extreme", "hardstyle", "hardtekk", "phonk"
+    )
+    private val genericArtistNames = setOf(
+        "", "unknown", "unknown artist", "youtube", "soundcloud", "vk",
+        "vk music", "various artists", "неизвестный исполнитель", "неизвестный",
+        "music", "topic", "audio"
+    )
+    private val artistSplitRegex = Regex("""(?i)\s*(?:,|;|&|/|\×|\bfeat\.?\b|\bft\.?\b|\s+x\s+)\s*""")
 
     internal fun isMashupTrack(title: String, artist: String = ""): Boolean {
         if (mashupKeywordRegex.containsMatchIn(title) || mashupKeywordRegex.containsMatchIn(artist)) {
@@ -2010,9 +2023,23 @@ object YandexMusicApi {
         val right = titleBody.substring(match.range.last + 1).trim()
         val leftLetters = alphaCharsRegex.findAll(left).count()
         val rightLetters = alphaCharsRegex.findAll(right).count()
-        return leftLetters >= 2 && rightLetters >= 2 &&
-            !left.contains("prod", ignoreCase = true) &&
-            !right.contains("prod", ignoreCase = true)
+        if (leftLetters < 2 || rightLetters < 2) return false
+        val leftLow = left.lowercase(Locale.ROOT)
+        val rightLow = right.lowercase(Locale.ROOT)
+        if (leftLow.contains("prod") || rightLow.contains("prod")) return false
+        // Reject audio-effect pairs like "Slowed + Reverb" or "Slow + Bass Boost"
+        val rightWords = rightLow.replace(Regex("""[^\p{L}\p{N}\s]+"""), " ").trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val leftWords = leftLow.replace(Regex("""[^\p{L}\p{N}\s]+"""), " ").trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val leftLast = leftWords.lastOrNull().orEmpty()
+        val rightAllModifiers = rightWords.isNotEmpty() && rightWords.all { it in mashupModifierTokens }
+        val leftAllModifiers = leftWords.isNotEmpty() && leftWords.all { it in mashupModifierTokens }
+        if (rightAllModifiers || leftAllModifiers) return false
+        if (leftLast in setOf("slowed", "slow", "слоу", "sped", "speed", "bass") &&
+            rightWords.firstOrNull().orEmpty() in setOf("reverb", "реверб", "bass", "boost", "boosted", "slowed", "slow")
+        ) {
+            return false
+        }
+        return true
     }
 
     internal fun isStrictLyricsTitleMatch(queryTitle: String, candidateTitle: String): Boolean {
@@ -2035,6 +2062,139 @@ object YandexMusicApi {
         if (cTokens.size > qTokens.size * 2 + 2) return false
         val overlap = qTokens.count { it in cTokens }
         return overlap.toFloat() / qTokens.size.toFloat() >= 0.60f
+    }
+
+    private fun normalizeArtistForMatch(raw: String): String = raw
+        .replace(anyBracketsRegex, " ")
+        .replace(featTailRegex, " ")
+        .replace(Regex("""(?i)\s*-\s*topic\s*$"""), "")
+        .lowercase(Locale.ROOT)
+        .replace(Regex("""[^\p{L}\p{N}\s]+"""), " ")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+
+    internal fun isGenericTrackArtist(artist: String): Boolean {
+        val norm = normalizeArtistForMatch(artist)
+        return norm in genericArtistNames
+    }
+
+    internal fun isDistinctiveRemixTitle(cleanedTitle: String): Boolean {
+        val norm = cleanedTitle
+            .replace(anyBracketsRegex, " ")
+            .lowercase(Locale.ROOT)
+            .replace(Regex("""[^\p{L}\p{N}\s]+"""), " ")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        val tokens = norm.split(' ').filter { it.length >= 2 }
+        return tokens.size >= 2 || (tokens.size == 1 && tokens[0].length >= 10)
+    }
+
+    private fun cyrillicOrLatinEquivalent(a: String, b: String): Boolean {
+        if (a == b) return true
+        if (minOf(a.length, b.length) >= 4 && (a.contains(b) || b.contains(a))) return true
+        val ta = translitLatinToCyrillic(a)
+        if (ta != null) {
+            if (ta == b || (minOf(ta.length, b.length) >= 4 && (ta.contains(b) || b.contains(ta)))) return true
+        }
+        val tb = translitLatinToCyrillic(b)
+        if (tb != null) {
+            if (tb == a || (minOf(tb.length, a.length) >= 4 && (tb.contains(a) || a.contains(tb)))) return true
+        }
+        // Loose phonetic overlap for known transliteration spelling variants (e.g. Oxxxymiron / Оксимирон)
+        if (ta != null && minOf(ta.length, b.length) >= 5 && phoneticCollapse(ta) == phoneticCollapse(b)) return true
+        if (tb != null && minOf(tb.length, a.length) >= 5 && phoneticCollapse(tb) == phoneticCollapse(a)) return true
+        return false
+    }
+
+    private fun phoneticCollapse(s: String): String = s
+        .replace(Regex("""(кс)+"""), "кс")
+        .replace(Regex("""([а-яa-z])\1+"""), "$1")
+        .replace('ы', 'и')
+        .replace('э', 'е')
+        .replace('ё', 'е')
+
+    internal fun isLyricsArtistMatch(
+        trackArtist: String,
+        trackTitle: String,
+        candidateArtist: String
+    ): Boolean {
+        val candParts = candidateArtist
+            .split(artistSplitRegex)
+            .map { normalizeArtistForMatch(it) }
+            .filter { it.isNotEmpty() && it !in genericArtistNames }
+        if (candParts.isEmpty()) return false
+
+        val trackParts = LinkedHashSet<String>()
+        trackArtist.split(artistSplitRegex)
+            .map { normalizeArtistForMatch(it) }
+            .filter { it.isNotEmpty() && it !in genericArtistNames }
+            .forEach { trackParts.add(it) }
+        val cleanTitle = cleanTitleForLyricsSearch(trackTitle)
+        val dashSplit = cleanTitle.split(Regex("""\s+[—–-]\s+"""), limit = 2)
+        if (dashSplit.size == 2) {
+            val fromTitle = normalizeArtistForMatch(dashSplit[0])
+            if (fromTitle.length >= 2 && fromTitle !in genericArtistNames) {
+                trackParts.add(fromTitle)
+            }
+        }
+        if (trackParts.isEmpty()) return false
+
+        for (tp in trackParts) {
+            val tTokens = tp.split(' ').filter { it.length >= 2 }.toSet()
+            for (cp in candParts) {
+                if (cyrillicOrLatinEquivalent(tp, cp)) return true
+                val cTokens = cp.split(' ').filter { it.length >= 2 }.toSet()
+                if (tTokens.isNotEmpty() && cTokens.isNotEmpty()) {
+                    val overlap = tTokens.count { tt -> cTokens.any { ct -> cyrillicOrLatinEquivalent(tt, ct) } }
+                    val minSize = minOf(tTokens.size, cTokens.size)
+                    if (minSize > 0 && overlap.toFloat() / minSize.toFloat() >= 0.50f) return true
+                }
+            }
+        }
+        return false
+    }
+
+    internal fun isPlausibleLyricsDuration(
+        candDurSec: Double,
+        trackDurSec: Double,
+        tempoProfile: LyricsTempoProfile
+    ): Boolean {
+        if (candDurSec <= 15.0 || trackDurSec <= 15.0) return true
+        return if (tempoProfile.kind == LyricsTempoKind.NORMAL && !tempoProfile.hasClubIntro) {
+            abs(candDurSec - trackDurSec) <= maxOf(22.0, trackDurSec * 0.25)
+        } else {
+            // Short club/TikTok cuts (e.g. 1:49 hardtekk edit of a 4:31 original) need a wide upper bound
+            candDurSec in 35.0..480.0
+        }
+    }
+
+    internal fun isAcceptableLyricsCandidate(
+        trackTitle: String,
+        trackArtist: String,
+        cleanedTitle: String,
+        candTitle: String,
+        candArtist: String,
+        candDurSec: Double,
+        trackDurSec: Double,
+        tempoProfile: LyricsTempoProfile
+    ): Boolean {
+        if (!isStrictLyricsTitleMatch(cleanedTitle, candTitle)) return false
+        if (!isPlausibleLyricsDuration(candDurSec, trackDurSec, tempoProfile)) return false
+
+        val cleanTitle = cleanTitleForLyricsSearch(trackTitle)
+        val hasDashArtist = cleanTitle.split(Regex("""\s+[—–-]\s+"""), limit = 2).size == 2
+        val hasRealArtist = !isGenericTrackArtist(trackArtist) || hasDashArtist
+        val isRemixOrModified = tempoProfile.kind != LyricsTempoKind.NORMAL || tempoProfile.hasClubIntro
+
+        return if (hasRealArtist) {
+            if (isLyricsArtistMatch(trackArtist, trackTitle, candArtist)) {
+                true
+            } else {
+                isRemixOrModified && isDistinctiveRemixTitle(cleanedTitle)
+            }
+        } else {
+            isDistinctiveRemixTitle(cleanedTitle)
+        }
     }
 
     internal fun cleanTitleForLyricsSearch(rawTitle: String): String {
@@ -2282,7 +2442,9 @@ object YandexMusicApi {
         artist: String,
         title: String,
         durSec: Int,
-        tempoProfile: LyricsTempoProfile
+        tempoProfile: LyricsTempoProfile,
+        rawTrackTitle: String = title,
+        rawTrackArtist: String = artist
     ): String? {
         return try {
             val q = "$artist $title".trim()
@@ -2300,34 +2462,43 @@ object YandexMusicApi {
                 val body = resp.body?.string().orEmpty()
                 if (!body.startsWith("{")) return null
                 val songs = JSONObject(body).optJSONObject("result")?.optJSONArray("songs") ?: return null
-                val titleLow = title.lowercase(Locale.ROOT).trim()
-                val artistLow = artist.lowercase(Locale.ROOT).trim()
                 val expectedDur = if (durSec > 15) durSec * tempoProfile.kind.defaultSpeedRatio else -1.0
                 var pickedId = 0L
                 var pickedDur = 0
                 var bestScore = -999.0
                 for (i in 0 until songs.length()) {
                     val s = songs.optJSONObject(i) ?: continue
-                    val nm = s.optString("name").lowercase(Locale.ROOT).trim()
+                    val nm = s.optString("name").trim()
                     val id = s.optLong("id", 0L)
-                    if (id <= 0L) continue
+                    if (id <= 0L || nm.isBlank()) continue
                     val dSec = (s.optLong("duration", 0L) / 1000L).toInt()
-                    var score = 0.0
-                    when {
-                        nm == titleLow -> score += 60.0
-                        titleLow.length >= 3 && (nm.contains(titleLow) || titleLow.contains(nm)) -> score += 35.0
-                        i == 0 -> score += 8.0
-                        else -> continue
-                    }
                     val arArr = s.optJSONArray("artists")
-                    if (artistLow.length >= 2 && arArr != null) {
-                        for (aIdx in 0 until arArr.length()) {
-                            val an = arArr.optJSONObject(aIdx)?.optString("name").orEmpty().lowercase(Locale.ROOT)
-                            if (an.contains(artistLow) || artistLow.contains(an)) {
-                                score += 45.0
-                                break
+                    val candArtistStr = buildList {
+                        if (arArr != null) {
+                            for (aIdx in 0 until arArr.length()) {
+                                val an = arArr.optJSONObject(aIdx)?.optString("name").orEmpty().trim()
+                                if (an.isNotBlank()) add(an)
                             }
                         }
+                    }.joinToString(", ")
+
+                    if (!isAcceptableLyricsCandidate(
+                            trackTitle = rawTrackTitle,
+                            trackArtist = rawTrackArtist,
+                            cleanedTitle = title,
+                            candTitle = nm,
+                            candArtist = candArtistStr,
+                            candDurSec = dSec.toDouble(),
+                            trackDurSec = durSec.toDouble(),
+                            tempoProfile = tempoProfile
+                        )
+                    ) {
+                        continue
+                    }
+
+                    var score = if (nm.equals(title, ignoreCase = true)) 60.0 else 35.0
+                    if (isLyricsArtistMatch(rawTrackArtist, rawTrackTitle, candArtistStr)) {
+                        score += 50.0
                     }
                     if (expectedDur > 15.0 && dSec > 15) {
                         score += 40.0 - minOf(abs(dSec - expectedDur), 60.0) * 0.65
@@ -2407,6 +2578,8 @@ object YandexMusicApi {
                         val o = arr.optJSONObject(i) ?: continue
                         val rowTitle = o.optString("trackName")
                         if (!isStrictLyricsTitleMatch(track.title, rowTitle)) continue
+                        val candDur = o.optDouble("duration", -1.0)
+                        if (candDur > 15.0 && !isPlausibleLyricsDuration(candDur, durSec.toDouble(), tempoProfile)) continue
                         val sy = o.optString("syncedLyrics")
                         if (sy.length > 12 && !sy.equals("null", true)) {
                             writeCachedLyrics(track.id, sy)
@@ -2415,11 +2588,12 @@ object YandexMusicApi {
                     }
                 }
             } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-            return@withContext "Мэшап: точного текста нет в базе — нажмите «✦ ИИ-текст», чтобы распознать вокал прямо из трека."
+            return@withContext "Мэшап: точного текста нет в базе — запускаем «✦ ИИ-текст» из аудио..."
         }
 
         // 2. Глубокая очистка скобочного И безскобочного мусора (Hardstyle / Ultra Slow / Slowed / Nightcore / VK / TikTok)
         val cleanedNoMod = cleanTitleForLyricsSearch(track.title)
+        val isRemixOrModified = tempoProfile.kind != LyricsTempoKind.NORMAL || tempoProfile.hasClubIntro
 
         val candidatePairs = LinkedHashSet<Pair<String, String>>()
         val primaryArtist = track.artist
@@ -2442,7 +2616,9 @@ object YandexMusicApi {
         val baseTitleForTranslit = if (dashSplit.size == 2) dashSplit[1].trim() else cleanedNoMod
         translitLatinToCyrillic(baseTitleForTranslit)?.let { cyrTitle ->
             if (primaryArtist.isNotBlank()) candidatePairs.add(primaryArtist to cyrTitle)
-            candidatePairs.add("" to cyrTitle)
+            if (primaryArtist.isBlank() || (isRemixOrModified && isDistinctiveRemixTitle(cyrTitle))) {
+                candidatePairs.add("" to cyrTitle)
+            }
         }
         if (candidatePairs.isEmpty()) {
             candidatePairs.add("" to cleanedNoMod)
@@ -2487,7 +2663,7 @@ object YandexMusicApi {
                         }
                         if (exactHit.isNotBlank()) {
                             val scaled = rescaleLrcTimestamps(exactHit, exactRatio, durSec.toDouble())
-                            val res = if (abs(exactRatio - 1.0) >= 0.025) "[re:zmusic-rescaled]\n$scaled" else scaled
+                            val res = if (abs(exactRatio - 1.0) >= 0.025) "[re:zmusic-rescaled]\n$scaled" else "[re:zmusic-exact-lrc]\n$scaled"
                             writeCachedLyrics(track.id, res)
                             return@withContext res
                         }
@@ -2499,16 +2675,32 @@ object YandexMusicApi {
         // 2б. Кросс-поиск LRC в базе Яндекс Музыки для треков из SoundCloud / YouTube / Spotify / VK!
         if (token.isNotBlank() && track.source != com.zmusic.mobile.model.MusicSource.YANDEX) {
             val crossQueries = candidatePairs.take(3).map { (a, t) -> "$a $t".trim() to t }.toMutableList()
-            if (cleanedNoMod.length >= 4 && crossQueries.none { it.first.equals(cleanedNoMod, ignoreCase = true) }) {
+            if (cleanedNoMod.length >= 4 &&
+                isRemixOrModified &&
+                isDistinctiveRemixTitle(cleanedNoMod) &&
+                crossQueries.none { it.first.equals(cleanedNoMod, ignoreCase = true) }
+            ) {
                 crossQueries.add(cleanedNoMod to cleanedNoMod)
             }
             for ((q, candT) in crossQueries) {
                 try {
                     if (q.length < 3) continue
-                    val ymHits = searchAll(token, q, emptySet()).tracks.take(5)
-                    val matched = ymHits.firstOrNull { hit ->
-                        isStrictLyricsTitleMatch(candT, hit.title)
-                    }
+                    val ymHits = searchAll(token, q, emptySet()).tracks.take(8)
+                    val matched = ymHits
+                        .filter { hit ->
+                            isAcceptableLyricsCandidate(
+                                trackTitle = track.title,
+                                trackArtist = track.artist,
+                                cleanedTitle = candT,
+                                candTitle = hit.title,
+                                candArtist = hit.artist,
+                                candDurSec = hit.durationMs / 1000.0,
+                                trackDurSec = durSec.toDouble(),
+                                tempoProfile = tempoProfile
+                            )
+                        }
+                        .sortedByDescending { isLyricsArtistMatch(track.artist, track.title, it.artist) }
+                        .firstOrNull()
                     if (matched != null) {
                         val ymPid = matched.id.substringBefore(":")
                         val ymLrc = fetchOfficialYandexLyricsById(ymPid, token)
@@ -2539,7 +2731,10 @@ object YandexMusicApi {
                 var bestPlain = ""
                 val searchList = candidatePairs.toMutableList()
                 val titleOnly = if (dashSplit.size == 2) dashSplit[1].trim() else cleanedNoMod
-                if (titleOnly.length >= 3 && searchList.none { it.first.isBlank() && it.second.equals(titleOnly, true) }) {
+                if (titleOnly.length >= 3 &&
+                    (primaryArtist.isBlank() || (isRemixOrModified && isDistinctiveRemixTitle(titleOnly))) &&
+                    searchList.none { it.first.isBlank() && it.second.equals(titleOnly, true) }
+                ) {
                     searchList.add("" to titleOnly)
                 }
                 val expectedOrigDur = if (durSec > 15) durSec * tempoProfile.kind.defaultSpeedRatio else -1.0
@@ -2552,16 +2747,30 @@ object YandexMusicApi {
                             val (gCode, gBody) = httpRequest(getUrl, timeoutMs = 4200)
                             if (gCode == 200 && gBody.startsWith("{")) {
                                 val obj = JSONObject(gBody)
-                                val synced = obj.optString("syncedLyrics")
-                                if (synced.length > 12 && !synced.equals("null", true)) {
-                                    val candDur = obj.optDouble("duration", -1.0)
-                                    val ratio = computeSafeLrcSpeedRatio(tempoProfile, candDur, durSec.toDouble())
-                                    val scaled = rescaleLrcTimestamps(synced, ratio, durSec.toDouble())
-                                    val tagged = if (abs(ratio - 1.0) >= 0.025) "[re:zmusic-rescaled]\n$scaled" else scaled
-                                    return@async tagged to ""
+                                val candDur = obj.optDouble("duration", -1.0)
+                                val rowTitle = obj.optString("trackName").ifBlank { candT }
+                                val rowArtist = obj.optString("artistName").ifBlank { candA }
+                                if (isAcceptableLyricsCandidate(
+                                        trackTitle = track.title,
+                                        trackArtist = track.artist,
+                                        cleanedTitle = candT,
+                                        candTitle = rowTitle,
+                                        candArtist = rowArtist,
+                                        candDurSec = candDur,
+                                        trackDurSec = durSec.toDouble(),
+                                        tempoProfile = tempoProfile
+                                    )
+                                ) {
+                                    val synced = obj.optString("syncedLyrics")
+                                    if (synced.length > 12 && !synced.equals("null", true)) {
+                                        val ratio = computeSafeLrcSpeedRatio(tempoProfile, candDur, durSec.toDouble())
+                                        val scaled = rescaleLrcTimestamps(synced, ratio, durSec.toDouble())
+                                        val tagged = if (abs(ratio - 1.0) >= 0.025) "[re:zmusic-rescaled]\n$scaled" else scaled
+                                        return@async tagged to ""
+                                    }
+                                    val plain = obj.optString("plainLyrics")
+                                    if (plain.length > 12 && !plain.equals("null", true) && bestPlain.isBlank()) bestPlain = plain
                                 }
-                                val plain = obj.optString("plainLyrics")
-                                if (plain.length > 12 && !plain.equals("null", true) && bestPlain.isBlank()) bestPlain = plain
                             }
                         }
 
@@ -2576,20 +2785,28 @@ object YandexMusicApi {
                             var bestSynced = ""
                             var bestCandDur = -1.0
                             var bestScore = -999.0
-                            val targetTitleLow = candT.lowercase(Locale.ROOT)
-                            val targetArtistLow = candA.lowercase(Locale.ROOT)
                             for (i in 0 until minOf(arr.length(), 10)) {
                                 val o = arr.optJSONObject(i) ?: continue
-                                val rowTitle = o.optString("trackName").lowercase(Locale.ROOT)
-                                val rowArtist = o.optString("artistName").lowercase(Locale.ROOT)
-                                if (!isStrictLyricsTitleMatch(targetTitleLow, rowTitle)) {
+                                val rowTitle = o.optString("trackName")
+                                val rowArtist = o.optString("artistName")
+                                val candDur = o.optDouble("duration", -1.0)
+                                if (!isAcceptableLyricsCandidate(
+                                        trackTitle = track.title,
+                                        trackArtist = track.artist,
+                                        cleanedTitle = candT,
+                                        candTitle = rowTitle,
+                                        candArtist = rowArtist,
+                                        candDurSec = candDur,
+                                        trackDurSec = durSec.toDouble(),
+                                        tempoProfile = tempoProfile
+                                    )
+                                ) {
                                     continue
                                 }
-                                val candDur = o.optDouble("duration", -1.0)
                                 val expectedDiff = if (expectedOrigDur > 15.0 && candDur > 15.0) abs(candDur - expectedOrigDur) else 0.0
                                 var score = 100.0 - minOf(expectedDiff, 60.0)
-                                if (targetArtistLow.length >= 2 && (rowArtist.contains(targetArtistLow) || targetArtistLow.contains(rowArtist))) {
-                                    score += 45.0
+                                if (isLyricsArtistMatch(track.artist, track.title, rowArtist)) {
+                                    score += 50.0
                                 }
                                 val rowProfile = detectLyricsTempoProfile(rowTitle)
                                 if (rowProfile.kind == LyricsTempoKind.NORMAL && tempoProfile.kind != LyricsTempoKind.NORMAL) {
@@ -2622,7 +2839,14 @@ object YandexMusicApi {
 
             val netEaseJob = async(Dispatchers.IO) {
                 for ((candA, candT) in candidatePairs.take(3)) {
-                    val neLrc = fetchNetEaseSyncedLyrics(candA, candT, durSec, tempoProfile)
+                    val neLrc = fetchNetEaseSyncedLyrics(
+                        artist = candA,
+                        title = candT,
+                        durSec = durSec,
+                        tempoProfile = tempoProfile,
+                        rawTrackTitle = track.title,
+                        rawTrackArtist = track.artist
+                    )
                     if (!neLrc.isNullOrBlank()) return@async neLrc
                 }
                 ""

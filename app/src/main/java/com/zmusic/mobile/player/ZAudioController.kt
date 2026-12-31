@@ -7779,12 +7779,7 @@ class ZAudioController(context: Context) {
         lyricsAreSynced = false
         lyricsIsStatus = false
 
-        if (text.isBlank() ||
-            text.contains("Загрузка текста") ||
-            text.contains("Выберите трек") ||
-            text.contains("недоступен") ||
-            text.contains("не найден")
-        ) {
+        if (AudioWaveformLyricsAligner.isLyricsStatusText(text)) {
             lyricsIsStatus = true
             return
         }

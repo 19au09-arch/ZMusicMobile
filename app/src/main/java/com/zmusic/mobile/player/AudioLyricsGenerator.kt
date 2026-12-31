@@ -378,6 +378,7 @@ object AudioLyricsGenerator {
             val maxWinSamples = (sampleRate * 11.5).toInt()
             val valleyBlock = (sampleRate * 0.20).toInt()
             val altLangTag = if (langTag.startsWith("ru", ignoreCase = true)) "en-US" else "ru-RU"
+            val isMashup = YandexMusicApi.isMashupTrack(track.title, track.artist)
             val looksBilingual = latinCheck.containsMatchIn(track.title) && cyrillicCheck.containsMatchIn(track.artist) ||
                 cyrillicCheck.containsMatchIn(track.title) && latinCheck.containsMatchIn(track.artist)
 
@@ -443,7 +444,7 @@ object AudioLyricsGenerator {
                         )
                         rawText = fbRes.first
                         if (fbRes.second) preferOnDevice = true
-                        if (rawText.isBlank() && (looksBilingual || recognizedLines.isEmpty()) && coroutineContext.isActive) {
+                        if (rawText.isBlank() && (looksBilingual || isMashup || recognizedLines.isEmpty()) && coroutineContext.isActive) {
                             val altRes = recognizePcmChunkOnMain(
                                 context = context,
                                 pcmBytes = fallbackChunk,
@@ -595,14 +596,14 @@ object AudioLyricsGenerator {
                         if (seg.startsWith("http")) seg else baseUri?.resolve(seg)?.toString().orEmpty()
                     }
                     .filter { it.startsWith("http") }
-                    .take(26)
+                    .take(72)
                     .toList()
                 if (segUrls.isEmpty()) return false
 
                 FileOutputStream(outFile).use { fos ->
                     var totalBytes = 0L
                     for (seg in segUrls) {
-                        if (totalBytes > 5_800_000L) break
+                        if (totalBytes > 9_500_000L) break
                         val bytes = fetchRawUrlBytes(seg, maxBytes = 512 * 1024)
                         if (bytes != null && bytes.isNotEmpty()) {
                             fos.write(bytes)
@@ -612,7 +613,7 @@ object AudioLyricsGenerator {
                 }
                 outFile.exists() && outFile.length() > 32 * 1024L
             } else {
-                val bytes = fetchRawUrlBytes(url, maxBytes = 5_600_000)
+                val bytes = fetchRawUrlBytes(url, maxBytes = 8_500_000)
                 if (bytes != null && bytes.size > 32 * 1024) {
                     outFile.writeBytes(bytes)
                     true

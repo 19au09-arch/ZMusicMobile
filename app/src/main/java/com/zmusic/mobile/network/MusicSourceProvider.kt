@@ -202,15 +202,46 @@ object MusicSourceRouter {
         streamUserAgentMap[url] = ua
     }
 
+    private const val SOURCE_COOLDOWN_MS = 45_000L
+    private data class SourceHealth(val consecutiveFails: Int = 0, val cooldownUntilMs: Long = 0L)
+    private val sourceHealthMap = ConcurrentHashMap<MusicSource, SourceHealth>()
+
+    internal fun isSourceInCooldown(source: MusicSource, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (source == MusicSource.YANDEX || source == MusicSource.LOCAL) return false
+        val stat = sourceHealthMap[source] ?: return false
+        return stat.cooldownUntilMs > nowMs
+    }
+
+    fun recordSourceOutcome(source: MusicSource, success: Boolean, nowMs: Long = System.currentTimeMillis()) {
+        if (source == MusicSource.YANDEX || source == MusicSource.LOCAL) return
+        if (success) {
+            sourceHealthMap.remove(source)
+            return
+        }
+        val prev = sourceHealthMap[source] ?: SourceHealth()
+        val fails = (prev.consecutiveFails + 1).coerceAtMost(10)
+        val cooldownUntil = if (fails >= 2) nowMs + SOURCE_COOLDOWN_MS else prev.cooldownUntilMs
+        sourceHealthMap[source] = SourceHealth(consecutiveFails = fails, cooldownUntilMs = cooldownUntil)
+    }
+
+    fun resetSourceHealth() {
+        sourceHealthMap.clear()
+    }
+
     private val openHttpClient by lazy {
+        val disp = okhttp3.Dispatcher().apply {
+            maxRequests = 48
+            maxRequestsPerHost = 12
+        }
         YandexMusicApi.okHttpClient.newBuilder()
+            .dispatcher(disp)
             // HTTP/1.1 исключает каскадный StreamResetException: CANCEL на AWS CloudFront и ТСПУ
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .followRedirects(true)
             .followSslRedirects(true)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(28, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .build()
     }
 
@@ -219,9 +250,9 @@ object MusicSourceRouter {
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .followRedirects(true)
             .followSslRedirects(true)
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(14, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
             .build()
     }
 
@@ -248,6 +279,7 @@ object MusicSourceRouter {
 
     private fun httpGet(url: String, headers: Map<String, String> = emptyMap()): Pair<Int, String> {
         var lastErr: Exception? = null
+        val t0 = System.currentTimeMillis()
         repeat(2) { attempt ->
             try {
                 val req = Request.Builder()
@@ -265,9 +297,14 @@ object MusicSourceRouter {
                 }
             } catch (e: Exception) {
                 lastErr = e
-                if (attempt == 0) {
-                    try { openHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
-                    try { Thread.sleep(140L) } catch (_: InterruptedException) {}
+                val elapsed = System.currentTimeMillis() - t0
+                if (attempt == 0 && elapsed < 3_000L && !Thread.currentThread().isInterrupted) {
+                    try { Thread.sleep(80L) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw e
+                    }
+                } else {
+                    throw lastErr ?: e
                 }
             }
         }
@@ -276,6 +313,7 @@ object MusicSourceRouter {
 
     private fun httpPostJson(url: String, json: String, headers: Map<String, String> = emptyMap()): Pair<Int, String> {
         var lastErr: Exception? = null
+        val t0 = System.currentTimeMillis()
         repeat(2) { attempt ->
             try {
                 val req = Request.Builder()
@@ -293,9 +331,14 @@ object MusicSourceRouter {
                 }
             } catch (e: Exception) {
                 lastErr = e
-                if (attempt == 0) {
-                    try { openHttpClient.connectionPool.evictAll() } catch (_: Exception) {}
-                    try { Thread.sleep(140L) } catch (_: InterruptedException) {}
+                val elapsed = System.currentTimeMillis() - t0
+                if (attempt == 0 && elapsed < 3_000L && !Thread.currentThread().isInterrupted) {
+                    try { Thread.sleep(80L) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw e
+                    }
+                } else {
+                    throw lastErr ?: e
                 }
             }
         }
@@ -330,6 +373,7 @@ object MusicSourceRouter {
     }
 
     fun clearStreamUrlsOnNetworkSwitch() {
+        resetSourceHealth()
         synchronized(openUrlCache) {
             openUrlCache.clear()
         }
@@ -2843,14 +2887,28 @@ object MusicSourceRouter {
             }
 
             // 1. Пробуем родной источник трека (для Spotify и VK сразу резолвим полный поток через Яндекс / YouTube / SoundCloud)
-            val nativeUrl = when (track.source) {
+            val skipNativeDueToCooldown = (track.source == MusicSource.SOUNDCLOUD || track.source == MusicSource.YOUTUBE) &&
+                isSourceInCooldown(track.source) && yandexToken.isNotBlank()
+            val nativeUrl = if (skipNativeDueToCooldown) {
+                null
+            } else when (track.source) {
                 MusicSource.YANDEX -> {
                     if (yandexToken.isNotBlank()) {
                         YandexMusicApi.resolveDirectStreamUrl(yandexToken, track.id, quality)
                     } else null
                 }
-                MusicSource.SOUNDCLOUD -> resolveSoundCloudStream(track, prewarm = prewarm)
-                MusicSource.YOUTUBE -> resolveYouTubeStream(track.sourceMeta.ifBlank { track.id }, quality, prewarm = prewarm)
+                MusicSource.SOUNDCLOUD -> {
+                    val u = withTimeoutOrNull(6_000L) { resolveSoundCloudStream(track, prewarm = prewarm) }
+                    recordSourceOutcome(MusicSource.SOUNDCLOUD, !u.isNullOrBlank())
+                    u
+                }
+                MusicSource.YOUTUBE -> {
+                    val u = withTimeoutOrNull(6_000L) {
+                        resolveYouTubeStream(track.sourceMeta.ifBlank { track.id }, quality, prewarm = prewarm)
+                    }
+                    recordSourceOutcome(MusicSource.YOUTUBE, !u.isNullOrBlank())
+                    u
+                }
                 MusicSource.LOCAL -> track.sourceMeta.takeIf {
                     it.startsWith("content://") || it.startsWith("file://") || it.startsWith("/")
                 }
@@ -2882,18 +2940,20 @@ object MusicSourceRouter {
             }
         }
 
-        // 2б. Параллельный поиск полного трека в YouTube Music и SoundCloud (в 2 раза быстрее последовательного перебора!)
-        val allowSc = !forceFallback || track.source != MusicSource.SOUNDCLOUD
-        val allowYt = !forceFallback || track.source != MusicSource.YOUTUBE
+        // 2б. Параллельный поиск полного трека в YouTube Music и SoundCloud (с учётом cooldown упавших сервисов)
+        val allowSc = (!forceFallback || track.source != MusicSource.SOUNDCLOUD) && !isSourceInCooldown(MusicSource.SOUNDCLOUD)
+        val allowYt = (!forceFallback || track.source != MusicSource.YOUTUBE) && !isSourceInCooldown(MusicSource.YOUTUBE)
         val (ytCandidates, scCandidates) = coroutineScope {
             val ytJob = async(Dispatchers.IO) {
-                if (allowYt) searchYouTubeMusic(fallbackQuery, emptySet(), limit = 5) else emptyList()
+                if (allowYt) withTimeoutOrNull(3_800L) {
+                    searchYouTubeMusic(fallbackQuery, emptySet(), limit = 5)
+                }.orEmpty() else emptyList()
             }
             val scJob = async(Dispatchers.IO) {
-                if (allowSc) {
+                if (allowSc) withTimeoutOrNull(3_800L) {
                     searchSoundCloud(fallbackQuery, emptySet(), limit = 6)
                         .filter { it.sourceMeta.isNotBlank() && !it.sourceMeta.startsWith("SNIP::") }
-                } else emptyList()
+                }.orEmpty() else emptyList()
             }
             ytJob.await() to scJob.await()
         }
@@ -2904,8 +2964,20 @@ object MusicSourceRouter {
 
         for (cand in bestOpenCandidates) {
             val url = when (cand.source) {
-                MusicSource.YOUTUBE -> resolveYouTubeStream(cand.sourceMeta.ifBlank { cand.id }, quality, prewarm = prewarm)
-                MusicSource.SOUNDCLOUD -> resolveSoundCloudStream(cand, prewarm = prewarm, allowSnippedStub = false)
+                MusicSource.YOUTUBE -> {
+                    val u = withTimeoutOrNull(5_000L) {
+                        resolveYouTubeStream(cand.sourceMeta.ifBlank { cand.id }, quality, prewarm = prewarm)
+                    }
+                    recordSourceOutcome(MusicSource.YOUTUBE, !u.isNullOrBlank())
+                    u
+                }
+                MusicSource.SOUNDCLOUD -> {
+                    val u = withTimeoutOrNull(5_000L) {
+                        resolveSoundCloudStream(cand, prewarm = prewarm, allowSnippedStub = false)
+                    }
+                    recordSourceOutcome(MusicSource.SOUNDCLOUD, !u.isNullOrBlank())
+                    u
+                }
                 else -> null
             }
             if (!url.isNullOrBlank()) {
@@ -3060,6 +3132,7 @@ object MusicSourceRouter {
 
             // 2. SoundCloud Related по треку
             val scJob = async {
+                if (isSourceInCooldown(MusicSource.SOUNDCLOUD)) return@async emptyList<TrackItem>()
                 withTimeoutOrNull(perSourceTimeoutMs) {
                     try {
                         val scId = if (seedTrack.source == MusicSource.SOUNDCLOUD) {
@@ -3080,6 +3153,7 @@ object MusicSourceRouter {
 
             // 3. YouTube Music Radio RDAMVM
             val ytJob = async {
+                if (isSourceInCooldown(MusicSource.YOUTUBE)) return@async emptyList<TrackItem>()
                 withTimeoutOrNull(perSourceTimeoutMs) {
                     try {
                         val vid = if (seedTrack.source == MusicSource.YOUTUBE) {
@@ -3259,6 +3333,7 @@ object MusicSourceRouter {
 
             // 2) SoundCloud
             val scJob = async {
+                if (isSourceInCooldown(MusicSource.SOUNDCLOUD)) return@async emptyList<TrackItem>()
                 withTimeoutOrNull(perSourceTimeoutMs) {
                     val out = ArrayList<TrackItem>()
                     try {
@@ -3289,6 +3364,7 @@ object MusicSourceRouter {
 
             // 3) YouTube Music
             val ytJob = async {
+                if (isSourceInCooldown(MusicSource.YOUTUBE)) return@async emptyList<TrackItem>()
                 withTimeoutOrNull(perSourceTimeoutMs) {
                     val out = ArrayList<TrackItem>()
                     try {
@@ -3322,6 +3398,7 @@ object MusicSourceRouter {
 
             // 4) Spotify
             val spJob = async {
+                if (isSourceInCooldown(MusicSource.SPOTIFY)) return@async emptyList<TrackItem>()
                 withTimeoutOrNull(perSourceTimeoutMs) {
                     val out = ArrayList<TrackItem>()
                     try {

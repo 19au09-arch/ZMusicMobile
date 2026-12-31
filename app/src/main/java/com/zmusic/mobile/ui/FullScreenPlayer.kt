@@ -95,6 +95,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -110,11 +112,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -448,16 +453,16 @@ fun FullScreenPlayerSheet(
                         val isFrostVortex = ctrl.visualTheme == ZVisualTheme.ARTHAS_SECRET
                         val coverSide = if (isFrostVortex) {
                             minOf(
-                                maxWidth - 48.dp,
-                                (maxHeight - 10.dp) / 1.22f
-                            ).coerceIn(180.dp, 322.dp)
+                                maxWidth - 68.dp,
+                                (maxHeight - 36.dp) / 1.26f
+                            ).coerceIn(172.dp, 306.dp)
                         } else {
                             minOf(
                                 maxWidth - 48.dp,
                                 maxHeight - 20.dp
                             ).coerceIn(156.dp, 322.dp)
                         }
-                        val crownSidePad = if (isFrostVortex) (coverSide * 0.10f).coerceIn(24.dp, 34.dp) else 0.dp
+                        val crownSidePad = if (isFrostVortex) (coverSide * 0.12f).coerceIn(26.dp, 38.dp) else 0.dp
                         val pageSlotW = coverSide + crownSidePad * 2f
                         val horizPad = ((maxWidth - pageSlotW) / 2f).coerceAtLeast(4.dp)
 
@@ -541,38 +546,41 @@ fun FullScreenPlayerSheet(
                                     ) { page ->
                                         val item = ctrl.playQueue.getOrNull(page)
                                         val isCurrent = page == ctrl.currentIndex
-                                        val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-                                            .absoluteValue
-                                            .coerceIn(0f, 1f)
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .graphicsLayer {
-                                                    val baseSc = lerp(1f, 0.90f, pageOffset)
-                                                    val pulseBoost = if (isCurrent && ctrl.isPlaying && ctrl.bpmPulseEnabled) {
-                                                        val rawP = bpmPulseState.value
-                                                        (if (rawP.isFinite()) rawP.coerceIn(0f, 1f) else 0f) * 0.048f
+                                                    val off = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                                        .absoluteValue
+                                                        .coerceIn(0f, 1f)
+                                                    val focus = 1f - off
+                                                    val rawP = if (ctrl.isPlaying && ctrl.bpmPulseEnabled) {
+                                                        val v = bpmPulseState.value
+                                                        if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
                                                     } else 0f
-                                                    val sc = if (isCurrent) {
-                                                        baseSc * (playingCoverScale + pulseBoost)
-                                                    } else {
-                                                        baseSc * 0.96f
-                                                    }
+                                                    val pulseBoost = rawP * 0.024f * focus * focus
+                                                    val sc = lerp(0.86f, playingCoverScale + pulseBoost, focus)
                                                     scaleX = sc
                                                     scaleY = sc
-                                                    if (isCurrent && ctrl.motionCoverEnabled) {
+                                                    val tiltWeight = if (ctrl.motionCoverEnabled) focus * focus else 0f
+                                                    if (tiltWeight > 0.001f) {
                                                         val tilt = tiltState.value
-                                                        cameraDistance = 14f * this.density
-                                                        rotationX = tilt.y * 8.5f
-                                                        rotationY = -tilt.x * 8.5f
-                                                        translationX = tilt.x * 6f
-                                                        translationY = tilt.y * 6f
+                                                        cameraDistance = 16f * this.density
+                                                        rotationX = tilt.y * 6.5f * tiltWeight
+                                                        rotationY = -tilt.x * 6.5f * tiltWeight
+                                                        translationX = tilt.x * 4.5f * tiltWeight
+                                                        translationY = tilt.y * 4.5f * tiltWeight
+                                                    } else {
+                                                        rotationX = 0f
+                                                        rotationY = 0f
+                                                        translationX = 0f
+                                                        translationY = 0f
                                                     }
-                                                    alpha = lerp(1f, 0.58f, pageOffset)
+                                                    alpha = lerp(0.56f, 1f, focus)
                                                 }
                                                 .padding(
-                                                    top = 0.dp,
-                                                    bottom = if (isFrostVortex) 6.dp else 0.dp
+                                                    top = if (isFrostVortex) 8.dp else 0.dp,
+                                                    bottom = if (isFrostVortex) 12.dp else 0.dp
                                                 )
                                                 .pointerInput(item?.id) {
                                                     detectTapGestures(
@@ -663,18 +671,21 @@ fun FullScreenPlayerSheet(
                                                                 shape = RoundedCornerShape(20.dp)
                                                             )
                                                     )
-                                                    if (isCurrent || pageOffset < 0.55f) {
-                                                        ArthasHelmCrownOverlay(
-                                                            secretMode = true,
-                                                            bpmPulseFlow = ctrl.bpmPulseFlow,
-                                                            animate = isCurrent && !com.zmusic.mobile.perf.DevicePerf.liteMode,
-                                                            alphaProvider = { (1f - pageOffset * 1.9f).coerceIn(0f, 1f) },
-                                                            modifier = Modifier
-                                                                .width(coverSide * 0.96f)
-                                                                .height(coverSide * 0.30f)
-                                                                .offset(y = -(coverSide * 0.165f))
-                                                        )
-                                                    }
+                                                    ArthasHelmCrownOverlay(
+                                                        secretMode = true,
+                                                        bpmPulseFlow = ctrl.bpmPulseFlow,
+                                                        animate = isCurrent && !com.zmusic.mobile.perf.DevicePerf.liteMode,
+                                                        alphaProvider = {
+                                                            val o = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                                                .absoluteValue
+                                                                .coerceIn(0f, 1f)
+                                                            (1f - o * 1.75f).coerceIn(0f, 1f)
+                                                        },
+                                                        modifier = Modifier
+                                                            .width(coverSide * 0.96f)
+                                                            .height(coverSide * 0.30f)
+                                                            .offset(y = -(coverSide * 0.16f))
+                                                    )
                                                 }
                                             }
                                             if (isCurrent) {
@@ -1344,10 +1355,22 @@ private fun PlayerKaraokeBox(
     }
 
     val firstVocal = ctrl.parsedLyrics.firstOrNull { !it.isInstrumental && it.timeSec >= 0f }
-    val inIntro = ctrl.lyricsAreSynced && firstVocal != null && firstVocal.timeSec >= 1.5f && effSec < firstVocal.timeSec - 0.08f
+    val inIntro = ctrl.lyricsAreSynced && firstVocal != null && firstVocal.timeSec >= 3.0f && effSec < firstVocal.timeSec - 0.08f
     val activeIdx = if (ctrl.lyricsAreSynced && !inIntro) {
         ctrl.parsedLyrics.indexOfLast { it.timeSec in 0f..(effSec + 0.08f) }
     } else -1
+
+    // Автозапуск ИИ-текста 1 раз для каждого трека/мэшапа, которого нет в базах LRC
+    val autoAiTriggeredIds = remember { mutableSetOf<String>() }
+    val currentTrackId = ctrl.currentTrack?.id
+    LaunchedEffect(currentTrackId, ctrl.isSearchingLyrics, ctrl.lyricsIsStatus, ctrl.parsedLyrics.size) {
+        val tr = ctrl.currentTrack
+        if (tr != null && !tr.isDemo && !ctrl.isSearchingLyrics && !ctrl.isGeneratingAiLyrics &&
+            (ctrl.lyricsIsStatus || ctrl.parsedLyrics.isEmpty()) && autoAiTriggeredIds.add(tr.id)
+        ) {
+            ctrl.generateAiLyricsForCurrentTrack()
+        }
+    }
 
     LaunchedEffect(activeIdx) {
         if (activeIdx < 0) return@LaunchedEffect
@@ -1355,12 +1378,12 @@ private fun PlayerKaraokeBox(
         if (isUserDraggingLyrics || (lastUserScrollEndMs > 0L && sinceDrag < 2400L)) return@LaunchedEffect
         val layout = listState.layoutInfo
         val viewportH = (layout.viewportEndOffset - layout.viewportStartOffset).coerceAtLeast(1)
-        val anchorOffset = (viewportH * 0.28f).toInt()
+        val anchorOffset = (viewportH * 0.30f).toInt()
         val visible = layout.visibleItemsInfo.firstOrNull { it.index == activeIdx }
         if (visible != null) {
             val delta = (visible.offset - anchorOffset).toFloat()
             if (abs(delta) > 4f) {
-                listState.animateScrollBy(delta, tween(durationMillis = 360, easing = SilkEase))
+                listState.animateScrollBy(delta, tween(durationMillis = 400, easing = VelvetOpenEase))
             }
         } else {
             val firstVis = layout.visibleItemsInfo.firstOrNull()?.index ?: 0
@@ -1368,7 +1391,7 @@ private fun PlayerKaraokeBox(
             if (dist <= 6) {
                 val avgSize = layout.visibleItemsInfo.map { it.size }.average().takeIf { !it.isNaN() }?.toFloat() ?: 64f
                 val estDelta = (activeIdx - firstVis) * avgSize - anchorOffset
-                listState.animateScrollBy(estDelta, tween(durationMillis = 360, easing = SilkEase))
+                listState.animateScrollBy(estDelta, tween(durationMillis = 400, easing = VelvetOpenEase))
             } else {
                 listState.scrollToItem(max(0, activeIdx - 2))
             }
@@ -1631,45 +1654,60 @@ private fun PlayerKaraokeBox(
                 }
             } else {
                 AnimatedVisibility(
-                    visible = inIntro,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut()
+                    visible = inIntro && firstVocal != null && (firstVocal.timeSec - effSec) >= 3.0f,
+                    enter = expandVertically() + fadeIn(tween(260, easing = VelvetOpenEase)),
+                    exit = shrinkVertically() + fadeOut(tween(220, easing = VelvetCloseEase))
                 ) {
-                    if (firstVocal != null) {
-                        val rem = max(0, (firstVocal.timeSec - effSec).toInt())
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = accent.copy(alpha = 0.16f),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                        ) {
-                            Text(
-                                text = "♪ Вступление / Проигрыш (-0:%02d)".format(rem),
-                                color = accent,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                            )
-                        }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 6.dp, top = 4.dp, bottom = 10.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        YandexInstrumentalDots(
+                            isActive = true,
+                            accentColor = accent
+                        )
                     }
                 }
 
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 8.dp, horizontal = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    0.00f to Color.Transparent,
+                                    0.08f to Color.Black,
+                                    0.88f to Color.Black,
+                                    1.00f to Color.Transparent
+                                ),
+                                blendMode = BlendMode.DstIn
+                            )
+                        }
                 ) {
-                    itemsIndexed(ctrl.parsedLyrics, key = { idx, line -> "${idx}_${line.timeSec}" }) { idx, line ->
-                        SmoothKaraokeLine(
-                            text = line.text,
-                            isActive = idx == activeIdx,
-                            isPast = ctrl.lyricsAreSynced && activeIdx >= 0 && idx < activeIdx,
-                            activeColor = Color.White,
-                            baseFontSize = 16.sp,
-                            enabled = ctrl.lyricsAreSynced && line.timeSec >= 0f,
-                            translatedText = if (ctrl.showLyricsTranslation) ctrl.translatedLyrics.getOrNull(idx) else null,
-                            onClick = { ctrl.seekToLyricLine(line.timeSec) }
-                        )
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 18.dp, bottom = 68.dp, start = 4.dp, end = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        itemsIndexed(ctrl.parsedLyrics, key = { idx, line -> "${idx}_${line.timeSec}" }) { idx, line ->
+                            SmoothKaraokeLine(
+                                text = line.text,
+                                isActive = idx == activeIdx,
+                                isPast = ctrl.lyricsAreSynced && activeIdx >= 0 && idx < activeIdx,
+                                activeColor = Color.White,
+                                baseFontSize = 21.sp,
+                                enabled = ctrl.lyricsAreSynced && line.timeSec >= 0f,
+                                translatedText = if (ctrl.showLyricsTranslation) ctrl.translatedLyrics.getOrNull(idx) else null,
+                                isInstrumental = line.isInstrumental,
+                                onClick = { ctrl.seekToLyricLine(line.timeSec) }
+                            )
+                        }
                     }
                 }
             }
@@ -1763,7 +1801,7 @@ private enum class SettingsPage(val title: String, val subtitle: String) {
     AUDIO("Звук и качество", "Битрейт, 32-bit DSP, эквалайзер, LUFS"),
     PLAYBACK("Воспроизведение и переходы", "Кроссфейд, пауза, наушники, скорость, сон"),
     NETWORK("Сеть и обход блокировок", "ByeDPI (YT / SC / Spotify), DoH DNS, тест"),
-    DATA("Данные, офлайн и обновления", "Автоскачивание, перенос музыки, GitHub")
+    DATA("Данные и обновления", "Офлайн, перенос музыки, GitHub")
 }
 
 @Composable
@@ -2102,7 +2140,7 @@ fun SoundAndFxSheetContent(
                         )
                         .bounceClick(pressedScale = 0.95f) {
                             if (ctrl.availableGithubRelease != null) {
-                                ctrl.downloadAndInstallGitHubUpdate()
+                                ctrl.openUpdateSheet()
                             } else if (!ctrl.githubUpdateChecking) {
                                 ctrl.checkForGitHubUpdate(silent = false)
                             }
@@ -2162,8 +2200,10 @@ fun SoundAndFxSheetContent(
                 }
             }
 
-            val totalFav = ctrl.likedTracks.count { !it.isDemo }
-            val offlineFav = ctrl.likedTracks.count { !it.isDemo && ctrl.isTrackDownloaded(it.id) }
+            val totalFav = remember(ctrl.likedTracks.size) { ctrl.likedTracks.count { !it.isDemo } }
+            val offlineFav = remember(ctrl.likedTracks.size, ctrl.downloadedTrackIds.size) {
+                ctrl.likedTracks.count { !it.isDemo && ctrl.isTrackDownloaded(it.id) }
+            }
 
             SettingsCategoryButton(
                 title = SettingsPage.APPEARANCE.title,
@@ -2205,7 +2245,7 @@ fun SoundAndFxSheetContent(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -2222,7 +2262,7 @@ fun SoundAndFxSheetContent(
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(page.title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(page.title, color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(page.subtitle, color = YandexColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Surface(
@@ -3082,8 +3122,10 @@ fun SoundAndFxSheetContent(
                     onAccent = onAccent,
                     onToggle = { ctrl.toggleFilterLocalTracksMaxDuration() }
                 )
-                val totalFav = ctrl.likedTracks.count { !it.isDemo }
-                val offlineFav = ctrl.likedTracks.count { !it.isDemo && ctrl.isTrackDownloaded(it.id) }
+                val totalFav = remember(ctrl.likedTracks.size) { ctrl.likedTracks.count { !it.isDemo } }
+                val offlineFav = remember(ctrl.likedTracks.size, ctrl.downloadedTrackIds.size) {
+                    ctrl.likedTracks.count { !it.isDemo && ctrl.isTrackDownloaded(it.id) }
+                }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = Color(0xFF232838),
@@ -3220,18 +3262,28 @@ fun SoundAndFxSheetContent(
         }
 
         // --- Обновления приложения с GitHub (19au09-arch/ZMusicMobile) ---
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = Color(0xFF171A24),
-            border = BorderStroke(
-                1.dp,
-                if (ctrl.availableGithubRelease != null) accent.copy(alpha = 0.65f) else Color(0x1EFFFFFF)
-            ),
-            modifier = Modifier.fillMaxWidth()
+        val updateRelease = ctrl.availableGithubRelease
+        val animatedCardProgress by animateFloatAsState(
+            targetValue = ctrl.githubUpdateProgress.coerceIn(0f, 1f),
+            animationSpec = tween(durationMillis = 160),
+            label = "settingsUpdateProgress"
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlass(
+                    shape = RoundedCornerShape(18.dp),
+                    tint = if (updateRelease != null) blendDark(Color(0xFF161C2B), accent, 0.20f) else Color(0xFF171A24),
+                    alphaTop = 0.78f,
+                    alphaBottom = 0.58f,
+                    borderAlphaTop = if (updateRelease != null) 0.58f else 0.28f,
+                    borderAlphaBottom = if (updateRelease != null) 0.20f else 0.08f,
+                    accentGlow = if (updateRelease != null) accent else Color.Transparent
+                )
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3247,18 +3299,36 @@ fun SoundAndFxSheetContent(
                             .clip(RoundedCornerShape(12.dp))
                             .border(1.dp, Color(0x553CEEFF), RoundedCornerShape(12.dp))
                     )
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             "ZMusic Mobile v${GitHubUpdater.currentVersionName()}",
                             color = Color.White,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold
                         )
-                        Text(
-                            GitHubUpdater.DEFAULT_REPO,
-                            color = YandexColors.TextSecondary,
-                            fontSize = 11.sp
-                        )
+                        if (updateRelease != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(accent.copy(alpha = 0.18f))
+                                    .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(50))
+                                    .padding(horizontal = 7.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    "v${GitHubUpdater.currentVersionName()} → ${updateRelease.versionTag}",
+                                    color = accent,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        } else {
+                            Text(
+                                GitHubUpdater.DEFAULT_REPO,
+                                color = YandexColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -3285,25 +3355,19 @@ fun SoundAndFxSheetContent(
                 }
 
                 Text(
-                    ctrl.githubUpdateStatus,
-                    color = if (ctrl.availableGithubRelease != null) accent else Color(0xFFB8C0D4),
+                    text = if (ctrl.githubUpdateDownloading) {
+                        val sp = ctrl.githubUpdateSpeedText.takeIf { it.isNotEmpty() }?.let { " • $it" }.orEmpty()
+                        "${ctrl.githubUpdateStage}$sp"
+                    } else {
+                        ctrl.githubUpdateStatus
+                    },
+                    color = if (updateRelease != null) accent else Color(0xFFB8C0D4),
                     fontSize = 12.sp
                 )
 
-                ctrl.availableGithubRelease?.releaseNotes?.takeIf { it.isNotBlank() }?.let { notes ->
-                    Text(
-                        notes.take(260),
-                        color = YandexColors.TextSecondary,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        maxLines = 5,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
                 if (ctrl.githubUpdateDownloading) {
                     LinearProgressIndicator(
-                        progress = { ctrl.githubUpdateProgress },
+                        progress = { animatedCardProgress },
                         color = accent,
                         trackColor = Color(0x26FFFFFF),
                         modifier = Modifier
@@ -3327,7 +3391,7 @@ fun SoundAndFxSheetContent(
                     ) {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 10.dp)) {
                             Text(
-                                if (ctrl.githubUpdateChecking) "Проверяем..." else "Проверить обновления",
+                                if (ctrl.githubUpdateChecking) "Проверяем..." else "Проверить",
                                 color = Color.White,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -3335,13 +3399,14 @@ fun SoundAndFxSheetContent(
                         }
                     }
 
-                    if (ctrl.availableGithubRelease != null) {
+                    if (updateRelease != null) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = accent,
                             modifier = Modifier
-                                .weight(1f)
+                                .weight(1.25f)
                                 .bounceClick(pressedScale = 0.96f) {
+                                    ctrl.openUpdateSheet()
                                     if (!ctrl.githubUpdateDownloading) {
                                         ctrl.downloadAndInstallGitHubUpdate()
                                     }
@@ -3349,7 +3414,11 @@ fun SoundAndFxSheetContent(
                         ) {
                             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 10.dp)) {
                                 Text(
-                                    if (ctrl.githubUpdateDownloading) "${(ctrl.githubUpdateProgress * 100).toInt()}%" else "Установить APK",
+                                    when {
+                                        ctrl.githubUpdateDownloading -> "${(animatedCardProgress * 100).toInt()}%"
+                                        ctrl.hasReadyUpdateApk -> "Установить"
+                                        else -> "Обновить ✦"
+                                    },
                                     color = onAccent,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.ExtraBold
@@ -3363,7 +3432,12 @@ fun SoundAndFxSheetContent(
 
         // Показывается ТОЛЬКО если в предыдущей сессии был пойман краш — 1 тап чтобы скопировать лог
         val crashFile = remember { java.io.File(ctx.filesDir, "last_crash.txt") }
-        var crashText by remember { mutableStateOf(if (crashFile.exists()) runCatching { crashFile.readText() }.getOrNull().orEmpty() else "") }
+        var crashText by remember { mutableStateOf("") }
+        LaunchedEffect(crashFile) {
+            crashText = withContext(Dispatchers.IO) {
+                if (crashFile.exists()) runCatching { crashFile.readText() }.getOrNull().orEmpty() else ""
+            }
+        }
         if (crashText.isNotBlank()) {
             Surface(
                 shape = RoundedCornerShape(14.dp),

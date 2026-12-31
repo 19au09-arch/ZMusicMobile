@@ -67,4 +67,31 @@ class LyricsTempoSyncTest {
         )
         assertEquals(1.0, ratio, 0.001)
     }
+
+    @Test
+    fun isMashupTrack_detectsMashupsWithoutFalsePositivesOnNormalTracks() {
+        assertTrue(YandexMusicApi.isMashupTrack("Say My Name (Mashup)"))
+        assertTrue(YandexMusicApi.isMashupTrack("Трек А мэшап Трек Б"))
+        assertTrue(YandexMusicApi.isMashupTrack("Мешап дня", "DJ Mix"))
+        assertTrue(YandexMusicApi.isMashupTrack("Numb vs Encore"))
+        assertTrue(YandexMusicApi.isMashupTrack("Blinding Lights x Starboy"))
+        assertTrue(YandexMusicApi.isMashupTrack("Song One / Song Two"))
+        assertTrue(YandexMusicApi.isMashupTrack("Track A + Track B"))
+
+        assertTrue(!YandexMusicApi.isMashupTrack("Say My Name (Hardtekk Ultra Slowed)"))
+        assertTrue(!YandexMusicApi.isMashupTrack("AC/DC Tribute", "Rock Band"))
+        assertTrue(!YandexMusicApi.isMashupTrack("Силуэт", "SLYKT x Friend"))
+        assertTrue(!YandexMusicApi.isMashupTrack("Night Drive (feat. Someone)"))
+    }
+
+    @Test
+    fun isStrictLyricsTitleMatch_blocksShortFalseSubstrings() {
+        assertTrue(YandexMusicApi.isStrictLyricsTitleMatch("Say My Name", "Say My Name (Slowed)"))
+        assertTrue(YandexMusicApi.isStrictLyricsTitleMatch("Силуэт", "Силуэт"))
+
+        assertTrue(!YandexMusicApi.isStrictLyricsTitleMatch("Me", "Say My Name"))
+        assertTrue(!YandexMusicApi.isStrictLyricsTitleMatch("Me (Hardtekk Ultra)", "Say My Name"))
+        assertTrue(!YandexMusicApi.isStrictLyricsTitleMatch("Run", "If You Ain't Runnin Game"))
+        assertTrue(!YandexMusicApi.isStrictLyricsTitleMatch("One", "Twenty One Pilots Greatest Hits Medley Mix"))
+    }
 }

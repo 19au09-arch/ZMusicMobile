@@ -67,6 +67,10 @@ object YandexMusicApi {
      * Используется и API-запросами, и обложками, и потоковым движком Media3 ExoPlayer (0 лишних TLS-рукопожатий!).
      */
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        })
         .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
         .proxySelector(DpiBypass.proxySelector)
         .dns(DpiBypass.dns)
@@ -154,12 +158,14 @@ object YandexMusicApi {
             appContextRef = appContext.applicationContext
         }
         coverDiskDir = File(cacheRoot, "covers_disk").apply { mkdirs() }
-        lyricsDiskDir = File(cacheRoot, "lyrics_cache_v2").apply { mkdirs() }
+        lyricsDiskDir = File(cacheRoot, "lyrics_cache_v3").apply { mkdirs() }
         try {
-            val legacyDir = File(cacheRoot, "lyrics_cache_v1")
-            if (legacyDir.exists()) {
-                legacyDir.listFiles()?.forEach { it.delete() }
-                legacyDir.delete()
+            for (oldName in listOf("lyrics_cache_v1", "lyrics_cache_v2")) {
+                val legacyDir = File(cacheRoot, oldName)
+                if (legacyDir.exists()) {
+                    legacyDir.listFiles()?.forEach { it.delete() }
+                    legacyDir.delete()
+                }
             }
         } catch (_: Throwable) {}
     }
@@ -1981,12 +1987,65 @@ object YandexMusicApi {
         return LyricsTempoProfile(kind = kind, hasClubIntro = hasClub)
     }
 
+    private val mashupKeywordRegex = Regex(
+        """(?iu)(?<![\p{L}\p{N}])(?:mashup|мэшап|мешап|megamix|мегамикс|medley)(?![\p{L}\p{N}])"""
+    )
+    private val mashupSeparatorRegex = Regex("""(?iu)\s+(?:vs\.?|/|×|\+)\s+|\s+x\s+""")
+    private val alphaCharsRegex = Regex("""\p{L}""")
+
+    internal fun isMashupTrack(title: String, artist: String = ""): Boolean {
+        if (mashupKeywordRegex.containsMatchIn(title) || mashupKeywordRegex.containsMatchIn(artist)) {
+            return true
+        }
+        val titleBody = title
+            .replace(anyBracketsRegex, " ")
+            .replace(featTailRegex, " ")
+            .let { t ->
+                val dashSplit = t.split(Regex("""\s+[—–-]\s+"""), limit = 2)
+                if (dashSplit.size == 2) dashSplit[1] else t
+            }
+            .trim()
+        val match = mashupSeparatorRegex.find(titleBody) ?: return false
+        val left = titleBody.substring(0, match.range.first).trim()
+        val right = titleBody.substring(match.range.last + 1).trim()
+        val leftLetters = alphaCharsRegex.findAll(left).count()
+        val rightLetters = alphaCharsRegex.findAll(right).count()
+        return leftLetters >= 2 && rightLetters >= 2 &&
+            !left.contains("prod", ignoreCase = true) &&
+            !right.contains("prod", ignoreCase = true)
+    }
+
+    internal fun isStrictLyricsTitleMatch(queryTitle: String, candidateTitle: String): Boolean {
+        fun normalize(raw: String): String = raw
+            .replace(anyBracketsRegex, " ")
+            .lowercase(Locale.ROOT)
+            .replace(Regex("""[^\p{L}\p{N}\s]+"""), " ")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+
+        val qNorm = normalize(queryTitle)
+        val cNorm = normalize(candidateTitle)
+        if (qNorm.isEmpty() || cNorm.isEmpty()) return false
+        if (qNorm == cNorm) return true
+        if (qNorm.length < 4 || cNorm.length < 4) return false
+
+        val qTokens = qNorm.split(' ').filter { it.length >= 2 }.toSet()
+        val cTokens = cNorm.split(' ').filter { it.length >= 2 }.toSet()
+        if (qTokens.isEmpty() || cTokens.isEmpty()) return false
+        if (cTokens.size > qTokens.size * 2 + 2) return false
+        val overlap = qTokens.count { it in cTokens }
+        return overlap.toFloat() / qTokens.size.toFloat() >= 0.60f
+    }
+
     internal fun cleanTitleForLyricsSearch(rawTitle: String): String {
         val cleaned = rawTitle
             .replace(lrcNoiseBracketsRegex, " ")
             .replace(anyBracketsRegex, " ")
             .replace(unbracketedNoiseRegex, " ")
             .replace(featTailRegex, " ")
+            .replace(Regex("""(?i)\bprod\.?\s+by\b.*$"""), " ")
+            .replace(Regex("""(?i)\b(?:official\s+(?:audio|video|lyric\s+video)|lyric\s+video|tiktok\s+version|bass\s+boosted|full\s+version)\b"""), " ")
+            .replace(Regex("""\s*\|.*$"""), " ")
             .replace(Regex("""#[^\s]+"""), " ")
             .replace(Regex("""\s{2,}"""), " ")
             .trim(' ', '-', '–', '—', '|', '•')
@@ -2336,6 +2395,29 @@ object YandexMusicApi {
             return@withContext res
         }
 
+        // 2. Мэшапы: не подставляем чужой текст от половины названия! Только точное совпадение полного названия.
+        if (isMashupTrack(track.title, track.artist)) {
+            val fullQ = "${track.artist.substringBefore(",").trim()} ${track.title}".trim()
+            try {
+                val url = "https://lrclib.net/api/search?q=" + URLEncoder.encode(fullQ, "UTF-8")
+                val (sCode, sBody) = httpRequest(url, timeoutMs = 3800)
+                if (sCode == 200 && sBody.startsWith("[")) {
+                    val arr = JSONArray(sBody)
+                    for (i in 0 until minOf(arr.length(), 6)) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val rowTitle = o.optString("trackName")
+                        if (!isStrictLyricsTitleMatch(track.title, rowTitle)) continue
+                        val sy = o.optString("syncedLyrics")
+                        if (sy.length > 12 && !sy.equals("null", true)) {
+                            writeCachedLyrics(track.id, sy)
+                            return@withContext sy
+                        }
+                    }
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+            return@withContext "Мэшап: точного текста нет в базе — нажмите «✦ ИИ-текст», чтобы распознать вокал прямо из трека."
+        }
+
         // 2. Глубокая очистка скобочного И безскобочного мусора (Hardstyle / Ultra Slow / Slowed / Nightcore / VK / TikTok)
         val cleanedNoMod = cleanTitleForLyricsSearch(track.title)
 
@@ -2416,15 +2498,16 @@ object YandexMusicApi {
 
         // 2б. Кросс-поиск LRC в базе Яндекс Музыки для треков из SoundCloud / YouTube / Spotify / VK!
         if (token.isNotBlank() && track.source != com.zmusic.mobile.model.MusicSource.YANDEX) {
-            for ((candA, candT) in candidatePairs.take(3)) {
+            val crossQueries = candidatePairs.take(3).map { (a, t) -> "$a $t".trim() to t }.toMutableList()
+            if (cleanedNoMod.length >= 4 && crossQueries.none { it.first.equals(cleanedNoMod, ignoreCase = true) }) {
+                crossQueries.add(cleanedNoMod to cleanedNoMod)
+            }
+            for ((q, candT) in crossQueries) {
                 try {
-                    val q = "$candA $candT".trim()
                     if (q.length < 3) continue
-                    val ymHits = searchAll(token, q, emptySet()).tracks.take(3)
+                    val ymHits = searchAll(token, q, emptySet()).tracks.take(5)
                     val matched = ymHits.firstOrNull { hit ->
-                        val ht = hit.title.lowercase(Locale.ROOT)
-                        val ct = candT.lowercase(Locale.ROOT)
-                        ht == ct || ht.contains(ct) || ct.contains(ht)
+                        isStrictLyricsTitleMatch(candT, hit.title)
                     }
                     if (matched != null) {
                         val ymPid = matched.id.substringBefore(":")
@@ -2499,7 +2582,7 @@ object YandexMusicApi {
                                 val o = arr.optJSONObject(i) ?: continue
                                 val rowTitle = o.optString("trackName").lowercase(Locale.ROOT)
                                 val rowArtist = o.optString("artistName").lowercase(Locale.ROOT)
-                                if (targetTitleLow.length >= 3 && !rowTitle.contains(targetTitleLow) && !targetTitleLow.contains(rowTitle)) {
+                                if (!isStrictLyricsTitleMatch(targetTitleLow, rowTitle)) {
                                     continue
                                 }
                                 val candDur = o.optDouble("duration", -1.0)

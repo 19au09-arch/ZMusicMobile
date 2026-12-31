@@ -6,6 +6,10 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -72,9 +76,49 @@ object DpiBypass {
     private const val KEY_MODE = "dpi_bypass_mode_v2"
     private const val KEY_DOH_ENABLED = "dpi_doh_enabled"
     private const val DNS_CACHE_TTL_MS = 20 * 60 * 1000L
-    private const val UPSTREAM_CONNECT_TIMEOUT_MS = 3_400
+    private const val DOMAIN_ROUTE_TTL_MS = 15 * 60 * 1000L
+    private const val HANDSHAKE_REPLY_TIMEOUT_MS = 2_100
+    private const val UPSTREAM_CONNECT_TIMEOUT_MS = 2_200
     private const val IP_PENALTY_TTL_MS = 3 * 60 * 1000L
     private const val SEGMENT_PAUSE_MS = 3L
+
+    internal enum class BridgeRoute(val label: String) {
+        CIADPI_PRIMARY("ByeDPI"),
+        CIADPI_ALT("ByeDPI-Alt"),
+        KOTLIN_TLS_SPLIT("TLS-Split"),
+        DIRECT_PLAIN("Direct")
+    }
+
+    private val domainRouteCache = ConcurrentHashMap<String, Pair<BridgeRoute, Long>>()
+
+    internal fun domainFamilyKey(host: String): String {
+        val clean = host.trim().lowercase().trimEnd('.')
+        return when {
+            clean == "googlevideo.com" || clean.endsWith(".googlevideo.com") -> "googlevideo.com"
+            clean == "youtube.com" || clean.endsWith(".youtube.com") || clean == "youtu.be" -> "youtube.com"
+            clean == "ytimg.com" || clean.endsWith(".ytimg.com") -> "ytimg.com"
+            clean == "soundcloud.cloud" || clean.endsWith(".soundcloud.cloud") -> "soundcloud.cloud"
+            clean == "sndcdn.com" || clean.endsWith(".sndcdn.com") -> "sndcdn.com"
+            clean == "soundcloud.com" || clean.endsWith(".soundcloud.com") -> "soundcloud.com"
+            clean == "spotify.com" || clean.endsWith(".spotify.com") -> "spotify.com"
+            clean == "scdn.co" || clean.endsWith(".scdn.co") -> "scdn.co"
+            clean == "spotifycdn.com" || clean.endsWith(".spotifycdn.com") -> "spotifycdn.com"
+            else -> {
+                val parts = clean.split('.')
+                if (parts.size >= 2) "${parts[parts.size - 2]}.${parts[parts.size - 1]}" else clean
+            }
+        }
+    }
+
+    internal fun cachedRouteLabelForHost(host: String): String {
+        val key = domainFamilyKey(host)
+        val entry = domainRouteCache[key] ?: return ""
+        return if (System.currentTimeMillis() - entry.second < DOMAIN_ROUTE_TTL_MS) {
+            entry.first.label
+        } else {
+            ""
+        }
+    }
 
     private data class IpHealthStat(
         @Volatile var avgRttMs: Int = 350,
@@ -334,6 +378,7 @@ object DpiBypass {
     private fun onActiveNetworkSwitched() {
         dnsCache.clear()
         ipHealthMap.clear()
+        domainRouteCache.clear()
         val vpnNow = isVpnActive(forceRefresh = true)
         if (mode == DpiBypassMode.OFF) {
             engineStatus = "Выключен"
@@ -368,6 +413,7 @@ object DpiBypass {
     fun refreshEngineAsync() {
         if (!isEnabled()) return
         ipHealthMap.clear()
+        domainRouteCache.clear()
         executor.execute {
             synchronized(engineLock) {
                 stopNativeCiadpiLocked()
@@ -433,6 +479,7 @@ object DpiBypass {
 
     fun setMode(newMode: DpiBypassMode) {
         mode = newMode
+        domainRouteCache.clear()
         try {
             prefs?.edit()?.putInt(KEY_MODE, newMode.id)?.apply()
         } catch (_: Exception) {}
@@ -531,6 +578,7 @@ object DpiBypass {
      * Живая самодиагностика прямо с телефона: проверяет ByeDPI, DNS, SoundCloud, YouTube и Spotify.
      */
     suspend fun runSelfTest(): String {
+        MusicSourceRouter.resetSourceHealth()
         val sb = StringBuilder()
         val vpnNow = isVpnActive(forceRefresh = true)
         val bPort = ensureBridgeAndEngineRunning()
@@ -545,36 +593,44 @@ object DpiBypass {
 
         val testClient = YandexMusicApi.okHttpClient.newBuilder()
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .build()
 
         val scIps = resolveHostForBridge("soundcloud.com")
         sb.appendLine("DNS SC: ${scIps.firstOrNull()?.hostAddress ?: "FAIL"}")
 
-        for ((label, url) in listOf(
+        val probes = listOf(
             "SoundCloud API" to "https://soundcloud.com",
             "SoundCloud CDN" to "https://playback.media-streaming.soundcloud.cloud",
             "YouTube" to "https://music.youtube.com/generate_204",
             "Spotify" to "https://open.spotify.com/embed/playlist/37i9dQZEVXbMDoHDwVN2tF"
-        )) {
-            val t0 = System.currentTimeMillis()
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", MusicSourceRouter.WEB_UA)
-                    .get()
-                    .build()
-                testClient.newCall(req).execute().use { resp ->
-                    val dt = System.currentTimeMillis() - t0
-                    sb.appendLine("$label: OK HTTP ${resp.code} (${dt} мс)")
+        )
+        val probeResults = coroutineScope {
+            probes.map { (label, url) ->
+                async(Dispatchers.IO) {
+                    val host = try { URI(url).host.orEmpty() } catch (_: Exception) { "" }
+                    val t0 = System.currentTimeMillis()
+                    try {
+                        val req = Request.Builder()
+                            .url(url)
+                            .header("User-Agent", MusicSourceRouter.WEB_UA)
+                            .get()
+                            .build()
+                        testClient.newCall(req).execute().use { resp ->
+                            val dt = System.currentTimeMillis() - t0
+                            val routeTag = cachedRouteLabelForHost(host).takeIf { it.isNotEmpty() }?.let { " [$it]" }.orEmpty()
+                            "$label: OK HTTP ${resp.code} (${dt} мс)$routeTag"
+                        }
+                    } catch (e: Exception) {
+                        val dt = System.currentTimeMillis() - t0
+                        "$label: ОШИБКА (${dt} мс) ${e.javaClass.simpleName}: ${e.message?.take(70)}"
+                    }
                 }
-            } catch (e: Exception) {
-                val dt = System.currentTimeMillis() - t0
-                sb.appendLine("$label: ОШИБКА (${dt} мс) ${e.javaClass.simpleName}: ${e.message?.take(70)}")
-            }
+            }.awaitAll()
         }
+        probeResults.forEach { sb.appendLine(it) }
 
         // Реальный end-to-end тест загрузки аудиопотоков (поиск -> ссылка -> байты звука!)
         sb.appendLine(MusicSourceRouter.debugTestSoundCloudAudio())
@@ -730,6 +786,15 @@ object DpiBypass {
         }
     }
 
+    private fun getAltCiadpiPortForHost(targetHost: String): Int {
+        if (!isEnabled()) return -1
+        val wantYt = isYouTubeDomain(targetHost) &&
+            (mode == DpiBypassMode.AUTO_BYEDPI || mode == DpiBypassMode.AGGRESSIVE_BYEDPI)
+        val altProc = if (wantYt) ciadpiProcess else ytCiadpiProcess
+        val altPort = if (wantYt) ciadpiPort else ytCiadpiPort
+        return if (altProc?.isAlive == true && altPort > 0) altPort else -1
+    }
+
     private fun terminateProcessCleanly(p: Process?) {
         if (p == null) return
         try { p.inputStream?.close() } catch (_: Exception) {}
@@ -792,20 +857,20 @@ object DpiBypass {
                 if (youtubeFirst) {
                     base.addAll(
                         listOf(
-                            // Группа 1 (YouTube/GGC): Disorder + Fake ClientHello с random (300 мс с первого пакета!)
-                            "-d", "1", "-n", "google.com", "-Q", "r", "-f", "-1", "-a", "1",
-                            // Группа 2: OOB + TLS Record Split -5+se (проверено на мобильном и домашнем ТСПУ без ENOPROTOOPT)
+                            // Группа 1 (YouTube/GGC): ограниченный TTL=6 Fake ClientHello + Disorder + TLS Record Split
+                            "-d", "1", "-t", "6", "-n", "google.com", "-Q", "r", "-f", "-1", "-r", "1+s", "-a", "1",
+                            // Группа 2: Чистый Disorder + TLS Record Split (без фейков и OOB)
+                            "-A", "torst,ssl_err",
+                            "-d", "1", "-r", "1+s", "-s", "1+s",
+                            // Группа 3: OOB + TLS Record Split -5+se
                             "-A", "torst,ssl_err",
                             "-o", "1", "-r", "-5+se", "-a", "1",
-                            // Группа 3 (Мобильные сети с близким GGC < 8 хопов: TTL=5 + рандом SNI, строго без -S/MD5SIG!)
+                            // Группа 4 (Мобильные сети с близким GGC < 8 хопов: TTL=5 + рандом SNI)
                             "-A", "torst,ssl_err",
                             "-d", "1", "-t", "5", "-n", "????.google.com", "-Q", "r", "-f", "-1",
-                            // Группа 4: Классика -s0 -o1 -d1 -r1+s
+                            // Группа 5: Классика -s0 -o1 -d1 -r1+s
                             "-A", "torst,ssl_err",
                             "-s", "0", "-o", "1", "-d", "1", "-r", "1+s",
-                            // Группа 5: Мульти-disorder + мульти-сплит
-                            "-A", "torst,ssl_err",
-                            "-d", "1", "-d", "3+s", "-s", "6+s", "-d", "9+s", "-s", "12+s", "-s", "15+s", "-r", "1+s",
                             // Группа 6: DisOOB + OOB + TLS Record Split
                             "-A", "torst,ssl_err",
                             "-q", "1+s", "-o", "1", "-r", "1+s"
@@ -814,20 +879,20 @@ object DpiBypass {
                 } else {
                     base.addAll(
                         listOf(
-                            // Группа 1 (SoundCloud/Spotify): OOB + TLS Record Split -5+se (~350–450 мс с первого пакета!)
+                            // Группа 1 (SoundCloud/Spotify): чистый Disorder + TLS Record Split (без OOB blackhole на CloudFront/Fastly!)
+                            "-d", "1", "-r", "1+s", "-s", "1+s",
+                            // Группа 2: Disorder + Fake ClientHello с TTL=5 (фейк не долетает до сервера)
+                            "-A", "torst,ssl_err",
+                            "-d", "1", "-t", "5", "-n", "www.google.com", "-Q", "r", "-f", "-1", "-r", "1+s",
+                            // Группа 3: OOB + TLS Record Split -5+se
+                            "-A", "torst,ssl_err",
                             "-o", "1", "-r", "-5+se", "-a", "1",
-                            // Группа 2: Disorder + Fake ClientHello с random-модификацией
-                            "-A", "torst,ssl_err",
-                            "-d", "1", "-n", "google.com", "-Q", "r", "-f", "-1", "-a", "1",
-                            // Группа 3: Короткий TTL + рандомный SNI (без -S/MD5SIG, который даёт Protocol not available на Android)
-                            "-A", "torst,ssl_err",
-                            "-d", "1", "-t", "5", "-n", "www.******.com", "-Q", "r", "-f", "-1", "-r", "1+s",
                             // Группа 4: Классика -s0 -o1 -d1 -r1+s
                             "-A", "torst,ssl_err",
                             "-s", "0", "-o", "1", "-d", "1", "-r", "1+s",
                             // Группа 5: Мульти-disorder + мульти-сплит
                             "-A", "torst,ssl_err",
-                            "-d", "1", "-d", "3+s", "-s", "6+s", "-d", "9+s", "-s", "12+s", "-s", "15+s", "-r", "1+s",
+                            "-d", "1", "-d", "3+s", "-s", "6+s", "-d", "9+s", "-s", "12+s", "-r", "1+s",
                             // Группа 6: DisOOB + OOB + TLS Record Split
                             "-A", "torst,ssl_err",
                             "-q", "1+s", "-o", "1", "-r", "1+s"
@@ -988,51 +1053,103 @@ object DpiBypass {
                 return
             }
 
-            // Выбираем и при необходимости мгновенно перезапускаем нативный профиль ByeDPI (Watchdog!)
-            val activeCiadpiPort = ensureHealthyCiadpiPortForHost(targetHost)
-            var viaCiadpi = false
-
-            if (activeCiadpiPort > 0) {
-                upstream = connectViaCiadpiSocks5Ip(activeCiadpiPort, addresses, targetPort)
-                if (upstream != null) viaCiadpi = true
-            }
-
-            if (upstream == null) {
-                upstream = connectDirectTcp(addresses, targetPort)
-            }
-
-            if (upstream == null) {
-                clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                clientOut.flush()
-                return
-            }
-
+            // Мгновенно отвечаем 200, читаем ClientHello один раз и при необходимости прозрачно перебираем маршруты обхода!
             clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
             clientOut.flush()
 
+            client.soTimeout = 10_000
+            val initialPacket = readInitialClientPacket(clientIn) ?: return
+
+            val familyKey = domainFamilyKey(targetHost)
+            val routeAttempts = ArrayList<Pair<BridgeRoute, Int>>(5)
+            if (isEnabled() && shouldBypassHost(targetHost)) {
+                val primaryPort = ensureHealthyCiadpiPortForHost(targetHost)
+                val altPort = getAltCiadpiPortForHost(targetHost)
+                if (primaryPort > 0) routeAttempts.add(BridgeRoute.CIADPI_PRIMARY to primaryPort)
+                if (altPort > 0 && altPort != primaryPort) routeAttempts.add(BridgeRoute.CIADPI_ALT to altPort)
+                routeAttempts.add(BridgeRoute.KOTLIN_TLS_SPLIT to -1)
+                routeAttempts.add(BridgeRoute.DIRECT_PLAIN to -1)
+
+                val cached = domainRouteCache[familyKey]
+                if (cached != null && (System.currentTimeMillis() - cached.second) < DOMAIN_ROUTE_TTL_MS) {
+                    val idx = routeAttempts.indexOfFirst { it.first == cached.first }
+                    if (idx > 0) {
+                        val preferred = routeAttempts.removeAt(idx)
+                        routeAttempts.add(0, preferred)
+                    }
+                }
+            } else {
+                routeAttempts.add(BridgeRoute.DIRECT_PLAIN to -1)
+            }
+
+            val replyBuf = ByteArray(16 * 1024)
+            var firstReplyLen = 0
+            for ((route, routePort) in routeAttempts) {
+                val tries = if (route == BridgeRoute.CIADPI_PRIMARY) 2 else 1
+                var connectedForRoute = false
+                repeat(tries) {
+                    if (connectedForRoute) return@repeat
+                    val candSocket = when (route) {
+                        BridgeRoute.CIADPI_PRIMARY, BridgeRoute.CIADPI_ALT -> {
+                            if (routePort > 0) connectViaCiadpiSocks5Ip(routePort, addresses, targetPort) else null
+                        }
+                        BridgeRoute.KOTLIN_TLS_SPLIT, BridgeRoute.DIRECT_PLAIN -> {
+                            connectDirectTcp(addresses, targetPort)
+                        }
+                    } ?: return@repeat
+
+                    try {
+                        candSocket.tcpNoDelay = true
+                        candSocket.soTimeout = HANDSHAKE_REPLY_TIMEOUT_MS
+                        val candOut = candSocket.getOutputStream()
+                        val candIn = candSocket.getInputStream()
+
+                        if (route == BridgeRoute.KOTLIN_TLS_SPLIT && isTlsClientHelloRecord(initialPacket)) {
+                            writeClientHelloBufferSplit(candOut, initialPacket)
+                        } else {
+                            candOut.write(initialPacket)
+                            candOut.flush()
+                        }
+
+                        val n = candIn.read(replyBuf)
+                        val isFatalAlert = n >= 7 &&
+                            (replyBuf[0].toInt() and 0xFF) == 0x15 &&
+                            (replyBuf[5].toInt() and 0xFF) == 0x02
+                        if (n > 0 && !isFatalAlert) {
+                            upstream = candSocket
+                            firstReplyLen = n
+                            connectedForRoute = true
+                            domainRouteCache[familyKey] = route to System.currentTimeMillis()
+                        } else {
+                            try { candSocket.close() } catch (_: Exception) {}
+                        }
+                    } catch (_: Exception) {
+                        try { candSocket.close() } catch (_: Exception) {}
+                    }
+                }
+                if (connectedForRoute) break
+            }
+
+            val activeUpstream = upstream ?: return
             client.soTimeout = 45_000
-            upstream.soTimeout = 45_000
-            upstream.tcpNoDelay = true
+            activeUpstream.soTimeout = 45_000
             try {
-                upstream.receiveBufferSize = 128 * 1024
-                upstream.sendBufferSize = 128 * 1024
+                activeUpstream.receiveBufferSize = 128 * 1024
+                activeUpstream.sendBufferSize = 128 * 1024
             } catch (_: Exception) {}
 
-            val upstreamIn = upstream.getInputStream()
-            val upstreamOut = upstream.getOutputStream()
+            clientOut.write(replyBuf, 0, firstReplyLen)
+            clientOut.flush()
 
-            // Если идём через нативный ciadpi — он сам делает OOB/Disorder/Fake/TLS-Split на сыром сокете!
-            // Если ciadpi недоступен — применяем безопасный Kotlin TLS Record Split.
-            if (!viaCiadpi && isEnabled() && shouldBypassHost(targetHost)) {
-                forwardInitialClientHelloSafeSplit(clientIn, upstreamOut)
-            }
+            val upstreamIn = activeUpstream.getInputStream()
+            val upstreamOut = activeUpstream.getOutputStream()
 
             val downstreamTask = executor.submit {
                 relayStream(upstreamIn, clientOut)
                 try { client.shutdownOutput() } catch (_: Exception) {}
             }
             relayStream(clientIn, upstreamOut)
-            try { upstream.shutdownOutput() } catch (_: Exception) {}
+            try { activeUpstream.shutdownOutput() } catch (_: Exception) {}
             try {
                 downstreamTask.get(5, TimeUnit.SECONDS)
             } catch (_: Exception) {
@@ -1295,34 +1412,46 @@ object DpiBypass {
     // БЕЗОПАСНЫЙ FALLBACK TLS RECORD SPLIT + УТИЛИТЫ ПОТОКОВ
     // ============================================================================================
 
-    @Throws(IOException::class)
-    private fun forwardInitialClientHelloSafeSplit(clientIn: BufferedInputStream, upstreamOut: OutputStream) {
+    private fun isTlsClientHelloRecord(packet: ByteArray): Boolean {
+        return packet.size > 17 &&
+            (packet[0].toInt() and 0xFF) == 0x16 &&
+            (packet[1].toInt() and 0xFF) == 0x03 &&
+            (packet[5].toInt() and 0xFF) == 0x01
+    }
+
+    private fun readInitialClientPacket(clientIn: BufferedInputStream): ByteArray? {
         val header = ByteArray(5)
         val headerRead = readAtMost(clientIn, header, 0, 5)
-        if (headerRead <= 0) return
+        if (headerRead <= 0) return null
 
         val isTlsHandshake = headerRead == 5 &&
             (header[0].toInt() and 0xFF) == 0x16 &&
             (header[1].toInt() and 0xFF) == 0x03
-
-        if (!isTlsHandshake) {
-            upstreamOut.write(header, 0, headerRead)
-            upstreamOut.flush()
-            return
+        if (isTlsHandshake) {
+            val recordLen = ((header[3].toInt() and 0xFF) shl 8) or (header[4].toInt() and 0xFF)
+            if (recordLen in 1..16384) {
+                val fullRecord = ByteArray(5 + recordLen)
+                System.arraycopy(header, 0, fullRecord, 0, 5)
+                readFully(clientIn, fullRecord, 5, recordLen)
+                return fullRecord
+            }
         }
 
-        val recordLen = ((header[3].toInt() and 0xFF) shl 8) or (header[4].toInt() and 0xFF)
-        if (recordLen <= 12 || recordLen > 16384) {
-            upstreamOut.write(header, 0, headerRead)
-            upstreamOut.flush()
-            return
+        val baos = ByteArrayOutputStream(256)
+        baos.write(header, 0, headerRead)
+        val avail = try { clientIn.available().coerceIn(0, 4096) } catch (_: Exception) { 0 }
+        if (avail > 0) {
+            val extra = ByteArray(avail)
+            val got = clientIn.read(extra, 0, avail)
+            if (got > 0) baos.write(extra, 0, got)
         }
+        return baos.toByteArray()
+    }
 
-        val fullRecord = ByteArray(5 + recordLen)
-        System.arraycopy(header, 0, fullRecord, 0, 5)
-        readFully(clientIn, fullRecord, 5, recordLen)
-
-        if ((fullRecord[5].toInt() and 0xFF) != 0x01) {
+    @Throws(IOException::class)
+    private fun writeClientHelloBufferSplit(upstreamOut: OutputStream, fullRecord: ByteArray) {
+        val recordLen = fullRecord.size - 5
+        if (recordLen <= 12 || !isTlsClientHelloRecord(fullRecord)) {
             upstreamOut.write(fullRecord)
             upstreamOut.flush()
             return
@@ -1339,7 +1468,9 @@ object DpiBypass {
         }
 
         writeSingleTlsRecord(upstreamOut, verMajor, verMinor, fullRecord, payloadStart, splitPos)
-        try { Thread.sleep(SEGMENT_PAUSE_MS) } catch (_: InterruptedException) {}
+        try { Thread.sleep(SEGMENT_PAUSE_MS) } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         writeSingleTlsRecord(upstreamOut, verMajor, verMinor, fullRecord, payloadStart + splitPos, recordLen - splitPos)
     }
 

@@ -11,6 +11,7 @@ import com.zmusic.mobile.network.DpiBypass
 import com.zmusic.mobile.network.MusicSourceRouter
 import com.zmusic.mobile.network.YandexMusicApi
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -28,6 +29,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 /**
@@ -75,19 +77,41 @@ class BypassChunkedDataSource(
         private val nextSegmentMap = ConcurrentHashMap<String, String>()
 
         private val workerId = AtomicInteger(1)
+        private val prewarmWorkerId = AtomicInteger(1)
+        private val prewarmGeneration = AtomicLong(0L)
+
+        fun bumpPrewarmGeneration(): Long = prewarmGeneration.incrementAndGet()
+
+        // Основной пул строго для активного воспроизведения ExoPlayer (никогда не блокирует Main thread!)
         private val prefetchPool = ThreadPoolExecutor(
             2,
             PREFETCH_CONCURRENCY + 4,
             30L,
             TimeUnit.SECONDS,
-            LinkedBlockingQueue(64),
+            LinkedBlockingQueue(96),
             { r -> Thread(r, "zmusic-chunk-${workerId.getAndIncrement()}").apply { isDaemon = true } },
-            ThreadPoolExecutor.CallerRunsPolicy()
+            ThreadPoolExecutor.AbortPolicy()
         ).apply { allowCoreThreadTimeOut(true) }
 
-        // Свежие TCP-сокеты HTTP/1.1 без Keep-Alive (0 байт на счётчике ТСПУ + быстрые таймауты против зависших узлов!)
+        // Отдельный fire-and-forget пул для спекулятивного прогрева (устаревшие задачи тихо вытесняются)
+        private val prewarmPool = ThreadPoolExecutor(
+            1,
+            6,
+            20L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(32),
+            { r -> Thread(r, "zmusic-prewarm-${prewarmWorkerId.getAndIncrement()}").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
+
+        // Свежие TCP-сокеты HTTP/1.1 без Keep-Alive (выделенный Dispatcher: 8 параллельных чанков не ждут лимит 5/host!)
         private val freshConnHttpClient: OkHttpClient by lazy {
+            val disp = Dispatcher().apply {
+                maxRequests = 48
+                maxRequestsPerHost = 16
+            }
             YandexMusicApi.okHttpClient.newBuilder()
+                .dispatcher(disp)
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
                 .connectTimeout(2800, TimeUnit.MILLISECONDS)
@@ -143,20 +167,23 @@ class BypassChunkedDataSource(
             val uri = try { Uri.parse(url) } catch (_: Exception) { return }
             if (!shouldIntercept(uri)) return
 
+            val expectedGen = prewarmGeneration.get()
             val ua = MusicSourceRouter.resolveUserAgentForStreamUrl(url)
             if (url.contains(".m3u8", ignoreCase = true)) {
-                prefetchPool.execute {
+                prewarmPool.execute {
+                    if (prewarmGeneration.get() != expectedGen) return@execute
                     try {
                         val manifestBytes = getOrFetchSmallFile(url, ua)
-                        prewarmHlsHeadFromManifest(url, String(manifestBytes, Charsets.UTF_8), ua)
+                        if (prewarmGeneration.get() != expectedGen) return@execute
+                        prewarmHlsHeadFromManifest(url, String(manifestBytes, Charsets.UTF_8), ua, expectedGen)
                     } catch (_: Exception) {}
                 }
             } else {
-                // YouTube / progressive: прогреваем первые 4 чанка по 12 КБ (48 КБ) параллельно!
+                // YouTube / progressive: прогреваем первые 4 чанка по 12 КБ (48 КБ) параллельно в prewarmPool!
                 for (i in 0 until SPECULATIVE_START_CHUNKS) {
                     val s = i.toLong() * SAFE_CHUNK_BYTES
                     val e = s + SAFE_CHUNK_BYTES - 1L
-                    scheduleCachedChunk(url, ua, s, e)
+                    schedulePrewarmChunk(url, ua, s, e, expectedGen)
                 }
             }
         }
@@ -167,13 +194,20 @@ class BypassChunkedDataSource(
             return baseUrl.toHttpUrlOrNull()?.resolve(clean)?.toString() ?: clean
         }
 
-        private fun prewarmHlsHeadFromManifest(manifestUrl: String, m3u8Text: String, ua: String) {
+        private fun prewarmHlsHeadFromManifest(
+            manifestUrl: String,
+            m3u8Text: String,
+            ua: String,
+            expectedGen: Long = prewarmGeneration.get()
+        ) {
+            if (prewarmGeneration.get() != expectedGen) return
             // 1. #EXT-X-MAP:URI="...init.mp4..." (поддерживаем и относительные пути!)
             val initRef = Regex("""#EXT-X-MAP:URI="([^"]+)"""").find(m3u8Text)?.groupValues?.getOrNull(1)
             if (!initRef.isNullOrBlank()) {
                 val initUrl = resolveRelativeUrl(manifestUrl, initRef)
                 if (initUrl.startsWith("http")) {
-                    prefetchPool.execute {
+                    prewarmPool.execute {
+                        if (prewarmGeneration.get() != expectedGen) return@execute
                         try { getOrFetchSmallFile(initUrl, ua) } catch (_: Exception) {}
                     }
                 }
@@ -197,7 +231,7 @@ class BypassChunkedDataSource(
                 for (i in 0 until HLS_FIRST_SEG_PREWARM_CHUNKS) {
                     val s = i.toLong() * SAFE_CHUNK_BYTES
                     val e = s + SAFE_CHUNK_BYTES - 1L
-                    scheduleCachedChunk(firstSeg, ua, s, e)
+                    schedulePrewarmChunk(firstSeg, ua, s, e, expectedGen)
                 }
             }
             val secondSeg = segUrls.getOrNull(1)
@@ -205,16 +239,46 @@ class BypassChunkedDataSource(
                 for (i in 0 until 2) {
                     val s = i.toLong() * SAFE_CHUNK_BYTES
                     val e = s + SAFE_CHUNK_BYTES - 1L
-                    scheduleCachedChunk(secondSeg, ua, s, e)
+                    schedulePrewarmChunk(secondSeg, ua, s, e, expectedGen)
                 }
             }
         }
 
-        private fun prewarmHeadChunks(url: String, ua: String, chunkCount: Int) {
+        private fun prewarmHeadChunks(
+            url: String,
+            ua: String,
+            chunkCount: Int,
+            expectedGen: Long = prewarmGeneration.get()
+        ) {
             for (i in 0 until chunkCount) {
                 val s = i.toLong() * SAFE_CHUNK_BYTES
                 val e = s + SAFE_CHUNK_BYTES - 1L
-                scheduleCachedChunk(url, ua, s, e)
+                schedulePrewarmChunk(url, ua, s, e, expectedGen)
+            }
+        }
+
+        private fun schedulePrewarmChunk(
+            url: String,
+            ua: String,
+            start: Long,
+            endInclusive: Long,
+            expectedGen: Long
+        ) {
+            val key = chunkKey(url, start, endInclusive)
+            val now = System.currentTimeMillis()
+            if (firstChunkCache[key]?.let { now - it.ts < RAM_CACHE_TTL_MS } == true) return
+            if (inflightChunks[key]?.let { !it.isCancelled } == true) return
+            prewarmPool.execute {
+                if (prewarmGeneration.get() != expectedGen) return@execute
+                val innerNow = System.currentTimeMillis()
+                if (firstChunkCache[key]?.let { innerNow - it.ts < RAM_CACHE_TTL_MS } == true) return@execute
+                try {
+                    val res = fetchRangeChunkWithRetries(url, ua, start, endInclusive)
+                    if (prewarmGeneration.get() == expectedGen) {
+                        trimCachesIfNeeded()
+                        firstChunkCache[key] = CachedChunk(res, System.currentTimeMillis())
+                    }
+                } catch (_: Exception) {}
             }
         }
 

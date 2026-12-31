@@ -103,6 +103,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
@@ -236,17 +237,32 @@ fun ZMusicApp(ctrl: ZAudioController) {
     var showWaveSettingsSheet by remember { mutableStateOf(false) }
     var showYearRecapSheet by remember { mutableStateOf(false) }
     var newYearSnowEnabled by remember { mutableStateOf(false) }
+    var activeHolidayGreeting by remember { mutableStateOf(HolidayThemeEngine.currentHolidayOrWinterFallback()) }
     var newYearGreetingTrigger by remember { mutableIntStateOf(0) }
     var showNewYearGreeting by remember { mutableStateOf(false) }
+    val holidayCtx = LocalContext.current
+    LaunchedEffect(Unit) {
+        val holiday = HolidayThemeEngine.currentHoliday() ?: return@LaunchedEffect
+        val prefs = holidayCtx.getSharedPreferences("zmusic_prefs", android.content.Context.MODE_PRIVATE)
+        if (prefs.getString("last_shown_holiday_id_v1", "") != holiday.id) {
+            prefs.edit().putString("last_shown_holiday_id_v1", holiday.id).apply()
+            activeHolidayGreeting = holiday
+            if (holiday.showSnow) {
+                newYearSnowEnabled = true
+            }
+            delay(650L)
+            newYearGreetingTrigger++
+        }
+    }
     LaunchedEffect(newYearGreetingTrigger) {
         if (newYearGreetingTrigger > 0) {
             showNewYearGreeting = true
-            delay(3600L)
+            delay(3800L)
             showNewYearGreeting = false
         }
     }
     LaunchedEffect(newYearSnowEnabled) {
-        if (!newYearSnowEnabled) {
+        if (!newYearSnowEnabled && activeHolidayGreeting.showSnow) {
             showNewYearGreeting = false
         }
     }
@@ -485,6 +501,7 @@ fun ZMusicApp(ctrl: ZAudioController) {
                             onToggleSnow = { enabled ->
                                 newYearSnowEnabled = enabled
                                 if (enabled) {
+                                    activeHolidayGreeting = HolidayThemeEngine.currentHolidayOrWinterFallback()
                                     newYearGreetingTrigger++
                                 }
                             },
@@ -787,15 +804,33 @@ fun ZMusicApp(ctrl: ZAudioController) {
                 )
             }
 
+            // --- Стеклянная шторка обновления ZMusic (OTA внутри приложения) ---
+            val pendingUpdateRelease = ctrl.availableGithubRelease
+            AnimatedVisibility(
+                visible = ctrl.showUpdateSheet && pendingUpdateRelease != null,
+                enter = fadeIn(tween(durationMillis = 320, easing = VelvetOpenEase)) +
+                    slideInVertically(tween(durationMillis = 380, easing = VelvetOpenEase)) { it / 3 },
+                exit = fadeOut(tween(durationMillis = 260, easing = VelvetCloseEase)) +
+                    slideOutVertically(tween(durationMillis = 280, easing = VelvetCloseEase)) { it / 3 }
+            ) {
+                if (pendingUpdateRelease != null) {
+                    UpdateAvailableModal(
+                        ctrl = ctrl,
+                        release = pendingUpdateRelease
+                    )
+                }
+            }
+
             // --- Неинтерактивный снегопад поверх всего интерфейса ---
             NewYearSnowfallOverlay(
                 visible = newYearSnowEnabled,
                 modifier = Modifier.fillMaxSize()
             )
 
-            // --- Аккуратное новогоднее поздравление (появляется при включении снега и плавно исчезает) ---
-            NewYearGreetingOverlay(
+            // --- Тематическое поздравление с праздником (по дате или по свайпу снежинки) ---
+            HolidayGreetingOverlay(
                 visible = showNewYearGreeting,
+                greeting = activeHolidayGreeting,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
@@ -1228,7 +1263,7 @@ fun HomeWaveScreen(
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(184.dp)
+                        .height(202.dp)
                         .pointerInput(Unit) {
                             detectVerticalDragGestures(
                                 onDragStart = { verticalPullAccum = 0f },
@@ -1243,7 +1278,7 @@ fun HomeWaveScreen(
                         }
                 ) {
                     val coverSize = 138.dp
-                    val pageSlotW = if (isArthasSecret) coverSize + 32.dp else coverSize
+                    val pageSlotW = if (isArthasSecret) coverSize + 40.dp else coverSize
                     val sidePad = ((maxWidth - pageSlotW) / 2f).coerceAtLeast(8.dp)
                     HorizontalPager(
                         state = homePager,
@@ -1254,30 +1289,39 @@ fun HomeWaveScreen(
                     ) { page ->
                         val item = ctrl.playQueue.getOrNull(page)
                         val isCurrent = page == ctrl.currentIndex
-                        val off = ((homePager.currentPage - page) + homePager.currentPageOffsetFraction)
-                            .absoluteValue
-                            .coerceIn(0f, 1f)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    val pulseBoost = if (isCurrent && ctrl.isPlaying && ctrl.bpmPulseEnabled) {
-                                        bpmPulseState.value * 0.052f
+                                    val off = ((homePager.currentPage - page) + homePager.currentPageOffsetFraction)
+                                        .absoluteValue
+                                        .coerceIn(0f, 1f)
+                                    val focus = 1f - off
+                                    val rawP = if (ctrl.isPlaying && ctrl.bpmPulseEnabled) {
+                                        val v = bpmPulseState.value
+                                        if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
                                     } else 0f
-                                    val sc = lerp(1f, 0.78f, off) * (1f + pulseBoost)
+                                    val pulseBoost = rawP * 0.018f * focus * focus
+                                    val sc = lerp(0.78f, 1f + pulseBoost, focus)
                                     scaleX = sc
                                     scaleY = sc
-                                    if (isCurrent && ctrl.motionCoverEnabled) {
+                                    val tiltWeight = if (ctrl.motionCoverEnabled) focus * focus else 0f
+                                    if (tiltWeight > 0.001f) {
                                         val tilt = tiltState.value
-                                        cameraDistance = 12f * density
-                                        rotationX = tilt.y * 8f
-                                        rotationY = -tilt.x * 8f
-                                        translationX = tilt.x * 5f
-                                        translationY = tilt.y * 5f
+                                        cameraDistance = 15f * density
+                                        rotationX = tilt.y * 5.5f * tiltWeight
+                                        rotationY = -tilt.x * 5.5f * tiltWeight
+                                        translationX = tilt.x * 3.5f * tiltWeight
+                                        translationY = tilt.y * 3.5f * tiltWeight
+                                    } else {
+                                        rotationX = 0f
+                                        rotationY = 0f
+                                        translationX = 0f
+                                        translationY = 0f
                                     }
-                                    alpha = lerp(1f, 0.28f, off)
+                                    alpha = lerp(0.28f, 1f, focus)
                                 }
-                                .padding(top = 28.dp)
+                                .padding(top = 34.dp, bottom = 8.dp)
                                 .bounceClick(pressedScale = 0.95f) {
                                     if (isCurrent) onOpenPlayer()
                                     else if (page in ctrl.playQueue.indices) ctrl.playQueueIndex(page)
@@ -1324,16 +1368,21 @@ fun HomeWaveScreen(
                                         preloaded = if (isCurrent) ctrl.currentCoverImage else null
                                     )
                                 }
-                                if (isArthasSecret && (isCurrent || off < 0.55f)) {
+                                if (isArthasSecret) {
                                     ArthasHelmCrownOverlay(
                                         secretMode = true,
                                         bpmPulseFlow = ctrl.bpmPulseFlow,
                                         animate = isCurrent && !waveBackgroundPaused && !com.zmusic.mobile.perf.DevicePerf.liteMode,
-                                        alphaProvider = { (1f - off * 1.9f).coerceIn(0f, 1f) },
+                                        alphaProvider = {
+                                            val o = ((homePager.currentPage - page) + homePager.currentPageOffsetFraction)
+                                                .absoluteValue
+                                                .coerceIn(0f, 1f)
+                                            (1f - o * 1.75f).coerceIn(0f, 1f)
+                                        },
                                         modifier = Modifier
                                             .width(coverSize * 0.96f)
                                             .height(coverSize * 0.30f)
-                                            .offset(y = -(coverSize * 0.165f))
+                                            .offset(y = -(coverSize * 0.16f))
                                     )
                                 }
                             }
@@ -2688,12 +2737,7 @@ private fun WaveMoodSheetContent(
                                 )
                                 .bounceClick(pressedScale = 0.95f) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    ctrl.selectMusicSource(src)
-                                    if (ctrl.waveAllPlatformsMix) {
-                                        ctrl.toggleWaveAllPlatformsMix(false)
-                                    } else {
-                                        ctrl.relaunchActiveWave()
-                                    }
+                                    ctrl.selectWaveSingleSource(src)
                                 }
                                 .padding(horizontal = 11.dp),
                             contentAlignment = Alignment.Center
@@ -2998,8 +3042,9 @@ private fun NewYearSnowTogglePill(
  * Появляется на ~3.6 секунды при включении снегопада и плавно исчезает, оставляя только снег.
  */
 @Composable
-private fun NewYearGreetingOverlay(
+private fun HolidayGreetingOverlay(
     visible: Boolean,
+    greeting: HolidayGreeting,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -3037,7 +3082,11 @@ private fun NewYearGreetingOverlay(
                 .border(
                     width = 0.85.dp,
                     brush = Brush.linearGradient(
-                        listOf(Color(0x52A8ECFF), Color(0x28FFFFFF), Color(0x38FFD97D))
+                        listOf(
+                            greeting.accentColor.copy(alpha = 0.46f),
+                            Color(0x28FFFFFF),
+                            greeting.secondaryColor.copy(alpha = 0.34f)
+                        )
                     ),
                     shape = cardShape
                 )
@@ -3051,22 +3100,25 @@ private fun NewYearGreetingOverlay(
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
-                            listOf(Color(0x408BE9FF), Color(0x168BE9FF))
+                            listOf(
+                                greeting.accentColor.copy(alpha = 0.32f),
+                                greeting.accentColor.copy(alpha = 0.10f)
+                            )
                         )
                     )
-                    .border(0.75.dp, Color(0x48A8ECFF), CircleShape),
+                    .border(0.75.dp, greeting.accentColor.copy(alpha = 0.42f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "❄",
-                    color = Color(0xFFDFF9FF),
+                    text = greeting.icon,
+                    color = Color(0xFFF7FAFF),
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "С Новым 2026 годом!",
+                    text = greeting.title,
                     color = Color(0xFFF7FAFF),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -3074,7 +3126,7 @@ private fun NewYearGreetingOverlay(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Пусть каждый трек попадает в настроение",
+                    text = greeting.subtitle,
                     color = Color(0xB8C7DDF0),
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Normal,

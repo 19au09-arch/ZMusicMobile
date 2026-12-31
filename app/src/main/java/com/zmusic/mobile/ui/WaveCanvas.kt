@@ -1633,26 +1633,40 @@ fun rememberDeviceTiltOffset(enabled: Boolean): State<Offset> {
         var smoothY = 0f
         var registered = false
         val isRotationVec = sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR
+        val rotMat = FloatArray(9)
+        val orient = FloatArray(3)
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent?) {
                 val v = event?.values ?: return
                 if (v.size < 2) return
-                val rawX = if (isRotationVec) v[1] * 3.2f else (-v[0] / 5.5f)
-                val rawY = if (isRotationVec) v[0] * 3.2f else (v[1] / 5.5f)
+                val rawX: Float
+                val rawY: Float
+                if (isRotationVec && v.size >= 3) {
+                    SensorManager.getRotationMatrixFromVector(rotMat, v)
+                    SensorManager.getOrientation(rotMat, orient)
+                    // Roll (orient[2]) и Pitch (orient[1]) независимы от азимута/поворота тела (yaw)!
+                    rawX = (orient[2] / 0.55f).coerceIn(-2.5f, 2.5f)
+                    rawY = (orient[1] / 0.55f).coerceIn(-2.5f, 2.5f)
+                } else {
+                    rawX = (-v[0] / 6.0f).coerceIn(-2.5f, 2.5f)
+                    rawY = (v[1] / 6.0f).coerceIn(-2.5f, 2.5f)
+                }
                 if (!calibrated) {
                     baseX = rawX
                     baseY = rawY
                     calibrated = true
                 } else {
-                    baseX += 0.006f * (rawX - baseX)
-                    baseY += 0.006f * (rawY - baseY)
+                    baseX += 0.012f * (rawX - baseX)
+                    baseY += 0.012f * (rawY - baseY)
                 }
-                val dx = (rawX - baseX).coerceIn(-1f, 1f)
-                val dy = (rawY - baseY).coerceIn(-1f, 1f)
-                smoothX += 0.16f * (dx - smoothX)
-                smoothY += 0.16f * (dy - smoothY)
-                if (abs(smoothX - tiltState.value.x) > 0.0035f || abs(smoothY - tiltState.value.y) > 0.0035f) {
+                val rawDx = (rawX - baseX).coerceIn(-1f, 1f)
+                val rawDy = (rawY - baseY).coerceIn(-1f, 1f)
+                val dx = if (abs(rawDx) < 0.018f) 0f else rawDx
+                val dy = if (abs(rawDy) < 0.018f) 0f else rawDy
+                smoothX += 0.11f * (dx - smoothX)
+                smoothY += 0.11f * (dy - smoothY)
+                if (abs(smoothX - tiltState.value.x) > 0.0025f || abs(smoothY - tiltState.value.y) > 0.0025f) {
                     tiltState.value = Offset(smoothX, smoothY)
                 }
             }

@@ -1,6 +1,9 @@
 package com.zmusic.mobile.player
 
 import com.zmusic.mobile.MainActivity
+import com.zmusic.mobile.model.MusicSource
+import com.zmusic.mobile.network.DpiBypass
+import com.zmusic.mobile.network.MusicSourceRouter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -53,5 +56,85 @@ class BugFixRegressionTest {
         assertTrue(redacted.contains("oauth_token=[REDACTED]"))
         assertTrue(redacted.contains("bot[REDACTED]"))
         assertTrue(redacted.contains("ZAudioController.kt:42"))
+    }
+
+    @Test
+    fun domainFamilyKey_normalizesSubdomainsForRouteCache() {
+        assertEquals("googlevideo.com", DpiBypass.domainFamilyKey("rr2---sn-gvnuxaxjvh-jx.googlevideo.com"))
+        assertEquals("youtube.com", DpiBypass.domainFamilyKey("music.youtube.com"))
+        assertEquals("youtube.com", DpiBypass.domainFamilyKey("youtu.be"))
+        assertEquals("soundcloud.cloud", DpiBypass.domainFamilyKey("playback.media-streaming.soundcloud.cloud"))
+        assertEquals("sndcdn.com", DpiBypass.domainFamilyKey("i1.sndcdn.com"))
+        assertEquals("soundcloud.com", DpiBypass.domainFamilyKey("api-v2.soundcloud.com"))
+        assertEquals("spotify.com", DpiBypass.domainFamilyKey("open.spotify.com"))
+        assertEquals("scdn.co", DpiBypass.domainFamilyKey("i.scdn.co"))
+        assertEquals("spotifycdn.com", DpiBypass.domainFamilyKey("image-cdn-ak.spotifycdn.com"))
+    }
+
+    @Test
+    fun sourceCircuitBreaker_coolsDownBrokenExternalServicesOnly() {
+        MusicSourceRouter.resetSourceHealth()
+        val t0 = 1_000_000L
+
+        MusicSourceRouter.recordSourceOutcome(MusicSource.YANDEX, success = false, nowMs = t0)
+        MusicSourceRouter.recordSourceOutcome(MusicSource.YANDEX, success = false, nowMs = t0)
+        assertFalse(MusicSourceRouter.isSourceInCooldown(MusicSource.YANDEX, nowMs = t0 + 1_000L))
+
+        MusicSourceRouter.recordSourceOutcome(MusicSource.LOCAL, success = false, nowMs = t0)
+        MusicSourceRouter.recordSourceOutcome(MusicSource.LOCAL, success = false, nowMs = t0)
+        assertFalse(MusicSourceRouter.isSourceInCooldown(MusicSource.LOCAL, nowMs = t0 + 1_000L))
+
+        MusicSourceRouter.recordSourceOutcome(MusicSource.SOUNDCLOUD, success = false, nowMs = t0)
+        assertFalse(MusicSourceRouter.isSourceInCooldown(MusicSource.SOUNDCLOUD, nowMs = t0 + 1_000L))
+
+        MusicSourceRouter.recordSourceOutcome(MusicSource.SOUNDCLOUD, success = false, nowMs = t0 + 500L)
+        assertTrue(MusicSourceRouter.isSourceInCooldown(MusicSource.SOUNDCLOUD, nowMs = t0 + 1_000L))
+        assertFalse(MusicSourceRouter.isSourceInCooldown(MusicSource.SOUNDCLOUD, nowMs = t0 + 46_000L))
+
+        MusicSourceRouter.recordSourceOutcome(MusicSource.SOUNDCLOUD, success = true, nowMs = t0 + 2_000L)
+        assertFalse(MusicSourceRouter.isSourceInCooldown(MusicSource.SOUNDCLOUD, nowMs = t0 + 2_500L))
+        MusicSourceRouter.resetSourceHealth()
+    }
+
+    @Test
+    fun resolveWaveRelaunchStation_neverRevertsToCollectionWhenDisabled() {
+        assertEquals(
+            "smart:collection",
+            ZAudioController.resolveWaveRelaunchStation(waveAllPlatformsMix = true, activeStationId = "user:onyourwave")
+        )
+        assertEquals(
+            "user:onyourwave",
+            ZAudioController.resolveWaveRelaunchStation(waveAllPlatformsMix = false, activeStationId = "smart:collection")
+        )
+        assertEquals(
+            "user:onyourwave",
+            ZAudioController.resolveWaveRelaunchStation(waveAllPlatformsMix = false, activeStationId = "")
+        )
+        assertEquals(
+            "genre:phonk",
+            ZAudioController.resolveWaveRelaunchStation(waveAllPlatformsMix = false, activeStationId = "genre:phonk")
+        )
+        assertEquals(
+            "smart:track:123",
+            ZAudioController.resolveWaveRelaunchStation(waveAllPlatformsMix = false, activeStationId = "smart:track:123")
+        )
+    }
+
+    @Test
+    fun computeSkipDebounceMs_zeroForInstantAndNinetyForRapidSkip() {
+        assertEquals(0L, ZAudioController.computeSkipDebounceMs(nowMs = 1_000L, lastSwitchAtMs = 950L, hasInstantSource = true))
+        assertEquals(0L, ZAudioController.computeSkipDebounceMs(nowMs = 1_000L, lastSwitchAtMs = 0L, hasInstantSource = true))
+        assertEquals(90L, ZAudioController.computeSkipDebounceMs(nowMs = 1_200L, lastSwitchAtMs = 1_000L, hasInstantSource = false))
+        assertEquals(90L, ZAudioController.computeSkipDebounceMs(nowMs = 1_349L, lastSwitchAtMs = 1_000L, hasInstantSource = false))
+        assertEquals(10L, ZAudioController.computeSkipDebounceMs(nowMs = 1_350L, lastSwitchAtMs = 1_000L, hasInstantSource = false))
+        assertEquals(10L, ZAudioController.computeSkipDebounceMs(nowMs = 1_000L, lastSwitchAtMs = 0L, hasInstantSource = false))
+    }
+
+    @Test
+    fun bumpPrewarmGeneration_strictlyMonotonic() {
+        val g1 = BypassChunkedDataSource.bumpPrewarmGeneration()
+        val g2 = BypassChunkedDataSource.bumpPrewarmGeneration()
+        val g3 = BypassChunkedDataSource.bumpPrewarmGeneration()
+        assertTrue(g2 > g1 && g3 > g2)
     }
 }

@@ -76,6 +76,7 @@ import com.zmusic.mobile.model.WaveMood
 import com.zmusic.mobile.model.WaveTuningConfig
 import com.zmusic.mobile.model.ZVisualTheme
 import com.zmusic.mobile.model.splitTrackArtists
+import com.zmusic.mobile.network.ApkDownloadResult
 import com.zmusic.mobile.network.DpiBypass
 import com.zmusic.mobile.network.DpiBypassMode
 import com.zmusic.mobile.network.GitHubReleaseInfo
@@ -326,7 +327,25 @@ class ZAudioController(context: Context) {
         private set
     var availableGithubRelease by mutableStateOf<GitHubReleaseInfo?>(null)
         private set
+    var showUpdateSheet by mutableStateOf(false)
+        private set
+    var githubUpdateStage by mutableStateOf("")
+        private set
+    var githubUpdateSpeedText by mutableStateOf("")
+        private set
+    var githubUpdateError by mutableStateOf<String?>(null)
+        private set
+    var githubUpdateAwaitingPermission by mutableStateOf(false)
+        private set
+    var githubUpdateReadyApk by mutableStateOf<java.io.File?>(null)
+        private set
+    var hasReadyUpdateApk by mutableStateOf(false)
+        private set
+    private var githubUpdateReadyTag: String = ""
+    private var lastTrackSwitchAtMs: Long = 0L
+    private var githubUpdateReadySha256: String? = null
     private var githubUpdateJob: Job? = null
+    private var githubUpdateDownloadJob: Job? = null
 
     val beatSyncEngine = BeatSyncEngine()
     @Volatile
@@ -398,12 +417,17 @@ class ZAudioController(context: Context) {
         }
     }
 
-    // --- Потоковый дисковый кэш Media3 (180 МБ, LRU) + общий HTTP/2 пул OkHttp с динамическим UA под каждый источник ---
+    // --- Потоковый дисковый кэш Media3 (180 МБ, LRU) + выделенный быстрый HTTP-пул ExoPlayer ---
     private val streamCache: SimpleCache = getOrCreateSimpleCache(appContext)
     private val mediaStreamHttpClient = YandexMusicApi.okHttpClient.newBuilder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 12
+        })
+        .connectionPool(okhttp3.ConnectionPool(12, 5, TimeUnit.MINUTES))
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -460,10 +484,10 @@ class ZAudioController(context: Context) {
         .setLoadControl(
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                    /* minBufferMs = */ if (com.zmusic.mobile.perf.DevicePerf.liteModeFast) 15_000 else 25_000,
-                    /* maxBufferMs = */ if (com.zmusic.mobile.perf.DevicePerf.liteModeFast) 45_000 else 90_000,
-                    /* bufferForPlaybackMs = */ 550,
-                    /* bufferForPlaybackAfterRebufferMs = */ 2_400
+                    /* minBufferMs = */ if (com.zmusic.mobile.perf.DevicePerf.liteModeFast) 18_000 else 28_000,
+                    /* maxBufferMs = */ if (com.zmusic.mobile.perf.DevicePerf.liteModeFast) 50_000 else 90_000,
+                    /* bufferForPlaybackMs = */ 350,
+                    /* bufferForPlaybackAfterRebufferMs = */ 1_200
                 )
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
@@ -1399,6 +1423,7 @@ class ZAudioController(context: Context) {
                 // 2-я (480 мс) — перезапуск нативных профилей ByeDPI + сброс пула сокетов и битого кэша;
                 // 3-я (550 мс) — автоматический кросс-платформенный Fallback этого же трека с другой площадки!
                 if (tr != null && !tr.isDemo && retryCountForCurrentTrack < 3 && (tr.source != MusicSource.YANDEX || oauthToken.isNotBlank())) {
+                    MusicSourceRouter.recordSourceOutcome(tr.source, success = false)
                     val attempt = ++retryCountForCurrentTrack
                     retriedExpiredUrlForToken = activeToken
                     MusicSourceRouter.invalidateCachedStreamUrl(tr.id)
@@ -1418,13 +1443,13 @@ class ZAudioController(context: Context) {
                             }
                         }
                         val backoffMs = when (attempt) {
-                            1 -> 220L
-                            2 -> 480L
-                            else -> 550L
+                            1 -> 140L
+                            2 -> 260L
+                            else -> 380L
                         }
                         delay(backoffMs)
                         if (playSessionToken == activeToken && currentIndex == targetIdx) {
-                            val needCrossPlatformFallback = attempt >= 3 && tr.source != MusicSource.YANDEX
+                            val needCrossPlatformFallback = attempt >= 2 && tr.source != MusicSource.YANDEX
                             playQueueIndex(
                                 index = targetIdx,
                                 startPositionMs = resumePosMs,
@@ -4629,6 +4654,7 @@ class ZAudioController(context: Context) {
 
     fun selectDpiBypassMode(mode: DpiBypassMode) {
         DpiBypass.setMode(mode)
+        MusicSourceRouter.resetSourceHealth()
         dpiBypassMode = mode
         YandexMusicApi.okHttpClient.connectionPool.evictAll()
         showToast("Обход DPI: ${mode.title}")
@@ -4664,11 +4690,21 @@ class ZAudioController(context: Context) {
             when (val res = GitHubUpdater.checkLatestRelease(GitHubUpdater.DEFAULT_REPO)) {
                 is UpdateCheckResult.UpdateAvailable -> {
                     availableGithubRelease = res.release
+                    githubUpdateError = null
+                    if (githubUpdateReadyTag != res.release.versionTag) {
+                        githubUpdateReadyApk = null
+                        hasReadyUpdateApk = false
+                        githubUpdateReadySha256 = null
+                        githubUpdateReadyTag = ""
+                    }
                     val mb = if (res.release.apkSizeBytes > 0) {
                         String.format(java.util.Locale.US, " (%.1f МБ)", res.release.apkSizeBytes / (1024f * 1024f))
                     } else ""
                     githubUpdateStatus = "Доступно обновление ${res.release.versionTag}$mb"
-                    showToast("Доступно обновление ZMusic ${res.release.versionTag}!")
+                    val dismissedTag = prefs.getString("dismissed_update_tag", "").orEmpty()
+                    if (!silent || dismissedTag != res.release.versionTag) {
+                        showUpdateSheet = true
+                    }
                 }
                 is UpdateCheckResult.UpToDate -> {
                     availableGithubRelease = null
@@ -4687,16 +4723,130 @@ class ZAudioController(context: Context) {
         }
     }
 
-    fun downloadAndInstallGitHubUpdate() {
+    fun openUpdateSheet() {
+        if (availableGithubRelease != null) {
+            showUpdateSheet = true
+        }
+    }
+
+    fun dismissUpdateSheet(rememberLater: Boolean = false) {
+        showUpdateSheet = false
+        if (rememberLater) {
+            val tag = availableGithubRelease?.versionTag.orEmpty()
+            if (tag.isNotBlank()) {
+                prefs.edit().putString("dismissed_update_tag", tag).apply()
+            }
+        }
+    }
+
+    fun cancelGitHubUpdateDownload() {
+        githubUpdateDownloadJob?.cancel()
+        githubUpdateDownloadJob = null
+        githubUpdateDownloading = false
+        githubUpdateProgress = 0f
+        githubUpdateStage = ""
+        githubUpdateSpeedText = ""
+    }
+
+    fun openGitHubReleaseInBrowserFallback() {
         val rel = availableGithubRelease ?: return
-        if (githubUpdateDownloading) return
         val opened = GitHubUpdater.openReleaseDownloadInBrowser(appContext, rel)
         if (opened) {
             githubUpdateStatus = "Открыта загрузка ${rel.apkFileName} в браузере ✓"
-            showToast("Скачайте и откройте ${rel.apkFileName} в браузере ✓")
+            showToast("Скачайте ${rel.apkFileName} в браузере ✓")
         } else {
             githubUpdateStatus = "Не удалось открыть ссылку загрузки"
             showToast("Не удалось открыть браузер для загрузки APK")
+        }
+    }
+
+    private fun proceedWithVerifiedApkInstall(apkFile: java.io.File, expectedSha256: String?) {
+        if (!GitHubUpdater.canInstallPackages(appContext)) {
+            githubUpdateAwaitingPermission = true
+            githubUpdateStage = "Разрешите установку для ZMusic"
+            githubUpdateStatus = "Включите разрешение и вернитесь назад — установка продолжится сама"
+            if (!GitHubUpdater.openUnknownSourcesSettings(appContext)) {
+                githubUpdateError = "Откройте настройки телефона и разрешите установку приложений для ZMusic"
+            }
+            return
+        }
+        githubUpdateAwaitingPermission = false
+        githubUpdateStage = "Открываем установщик Android..."
+        val launched = GitHubUpdater.launchApkInstaller(appContext, apkFile, expectedSha256)
+        if (launched) {
+            githubUpdateStatus = "Подтвердите обновление в окне Android ✓"
+        } else {
+            githubUpdateError = "Не удалось открыть системный установщик. Можно скачать APK через браузер."
+            githubUpdateStatus = "Ошибка запуска установщика"
+        }
+    }
+
+    fun onAppResumedForPendingUpdate() {
+        val readyFile = githubUpdateReadyApk
+        if (githubUpdateAwaitingPermission && readyFile != null && readyFile.exists() &&
+            GitHubUpdater.canInstallPackages(appContext)
+        ) {
+            proceedWithVerifiedApkInstall(readyFile, githubUpdateReadySha256)
+        }
+    }
+
+    fun downloadAndInstallGitHubUpdate() {
+        val rel = availableGithubRelease ?: return
+        if (githubUpdateDownloading) return
+        githubUpdateError = null
+        githubUpdateAwaitingPermission = false
+        saveBackupToDownloadsAsync(showResultToast = false, immediate = true)
+
+        val ready = githubUpdateReadyApk
+        if (ready != null && ready.exists() && githubUpdateReadyTag == rel.versionTag) {
+            proceedWithVerifiedApkInstall(ready, githubUpdateReadySha256)
+            return
+        }
+
+        githubUpdateDownloadJob?.cancel()
+        githubUpdateDownloading = true
+        githubUpdateProgress = 0f
+        githubUpdateStage = "Подключение к GitHub..."
+        githubUpdateSpeedText = ""
+        githubUpdateDownloadJob = scope.launch {
+            val result = GitHubUpdater.downloadAndVerifyApk(
+                context = appContext,
+                release = rel
+            ) { pct, stage, dlBytes, totBytes, bps ->
+                scope.launch {
+                    githubUpdateProgress = pct
+                    githubUpdateStage = stage
+                    val dlMb = dlBytes / (1024f * 1024f)
+                    val totMb = if (totBytes > 0L) totBytes / (1024f * 1024f) else 0f
+                    val speedMb = bps / (1024f * 1024f)
+                    githubUpdateSpeedText = when {
+                        totMb > 0f && bps > 0L -> String.format(java.util.Locale.US, "%.1f / %.1f МБ • %.1f МБ/с", dlMb, totMb, speedMb)
+                        totMb > 0f -> String.format(java.util.Locale.US, "%.1f / %.1f МБ", dlMb, totMb)
+                        dlBytes > 0L -> String.format(java.util.Locale.US, "%.1f МБ", dlMb)
+                        else -> ""
+                    }
+                }
+            }
+            when (result) {
+                is ApkDownloadResult.Ready -> {
+                    githubUpdateReadyApk = result.apkFile
+                    hasReadyUpdateApk = true
+                    githubUpdateReadyTag = rel.versionTag
+                    githubUpdateReadySha256 = result.sha256Hex
+                    githubUpdateDownloading = false
+                    githubUpdateProgress = 1f
+                    githubUpdateStage = "SHA-256 и подпись подтверждены ✓"
+                    proceedWithVerifiedApkInstall(result.apkFile, result.sha256Hex)
+                }
+                is ApkDownloadResult.Failed -> {
+                    githubUpdateDownloading = false
+                    githubUpdateProgress = 0f
+                    githubUpdateStage = ""
+                    githubUpdateSpeedText = ""
+                    githubUpdateError = result.reason
+                    githubUpdateStatus = result.reason
+                }
+            }
         }
     }
 
@@ -5379,9 +5529,8 @@ class ZAudioController(context: Context) {
         if (!lyricsAreSynced || parsedLyrics.isEmpty()) return ""
         val effSec = effectiveLyricsTimeSec(posMs)
         val firstVocal = parsedLyrics.firstOrNull { !it.isInstrumental && it.timeSec >= 0f }
-        if (firstVocal != null && firstVocal.timeSec >= 1.5f && effSec < firstVocal.timeSec - 0.08f) {
-            val rem = max(0, (firstVocal.timeSec - effSec).toInt())
-            return "♪ Вступление (-0:%02d)".format(rem)
+        if (firstVocal != null && firstVocal.timeSec >= 3.0f && effSec < firstVocal.timeSec - 0.08f) {
+            return "• • •"
         }
         val active = parsedLyrics.lastOrNull { it.timeSec in 0f..(effSec + 0.08f) } ?: return ""
         return if (active.isInstrumental) "♪ • • •" else active.text
@@ -6096,10 +6245,46 @@ class ZAudioController(context: Context) {
     }
 
     fun toggleWaveAllPlatformsMix(enabled: Boolean = !waveAllPlatformsMix) {
+        waveRetuneJob?.cancel()
+        beginNewWaveGeneration()
         waveAllPlatformsMix = enabled
         prefs.edit().putBoolean("wave_all_platforms_v1", enabled).apply()
+        if (!enabled && activeStationId == "smart:collection") {
+            activeStationId = "user:onyourwave"
+        }
         saveBackupToDownloadsAsync(showResultToast = false)
-        scheduleTunedWaveLaunch()
+        relaunchActiveWave()
+    }
+
+    fun selectWaveSingleSource(source: MusicSource) {
+        waveRetuneJob?.cancel()
+        beginNewWaveGeneration()
+        waveAllPlatformsMix = false
+        prefs.edit().putBoolean("wave_all_platforms_v1", false).apply()
+        smartWaveSeedTrack = null
+        if (activeStationId == "smart:collection" || activeStationId.startsWith("smart:track:")) {
+            activeStationId = "user:onyourwave"
+        }
+        MusicSourceRouter.resetSourceHealth()
+        val sourceChanged = activeMusicSource != source
+        if (sourceChanged) {
+            activeMusicSource = source
+            prefs.edit().putInt("music_source", source.id).apply()
+            if (lastSearchQuery.isNotBlank()) {
+                performSearch(lastSearchQuery)
+            }
+            val snapLikes = likedIdsSet.toSet()
+            scope.launch {
+                val fetched = MusicSourceRouter.fetchChart(source, oauthToken, snapLikes)
+                if (fetched.isNotEmpty() && activeMusicSource == source) {
+                    chartTracks.clear()
+                    chartTracks.addAll(fetched)
+                }
+            }
+        }
+        saveBackupToDownloadsAsync(showResultToast = false)
+        showToast("Волна: ${source.title}")
+        startWaveStation(activeStationId.ifBlank { "user:onyourwave" })
     }
 
     fun resetWaveTuningAndLaunch() {
@@ -6125,16 +6310,22 @@ class ZAudioController(context: Context) {
 
     fun relaunchActiveWave() {
         val seedTrack = smartWaveSeedTrack
+        val target = resolveWaveRelaunchStation(waveAllPlatformsMix, activeStationId)
         when {
-            waveAllPlatformsMix || activeStationId == "smart:collection" -> startWaveByCollection()
-            activeStationId.startsWith("smart:track:") && seedTrack != null -> startWaveByTrack(seedTrack)
-            else -> startWaveStation(activeStationId.ifBlank { "user:onyourwave" })
+            target == "smart:collection" -> startWaveByCollection()
+            target.startsWith("smart:track:") && seedTrack != null -> startWaveByTrack(seedTrack)
+            else -> {
+                activeStationId = if (target.startsWith("smart:track:")) "user:onyourwave" else target
+                startWaveStation(activeStationId)
+            }
         }
     }
 
     fun startWaveStation(stationId: String, titleOverride: String? = null) {
         waveRetuneJob?.cancel()
         val gen = beginNewWaveGeneration()
+        waveAllPlatformsMix = false
+        prefs.edit().putBoolean("wave_all_platforms_v1", false).apply()
         smartWaveSeedTrack = null
         activeStationId = stationId
         isWaveActive = true
@@ -6495,6 +6686,13 @@ class ZAudioController(context: Context) {
                 }
                 return@runOnMain
             }
+            if (!keepWaveFlag) {
+                waveRetuneJob?.cancel()
+                beginNewWaveGeneration()
+            }
+            prefetchJob?.cancel()
+            autoAlignLyricsJob?.cancel()
+            errorRecoveryJob?.cancel()
             isWaveActive = keepWaveFlag
             activeSourceTitle = sourceTitle
             activeChipLabel = chipLabel
@@ -6600,36 +6798,60 @@ class ZAudioController(context: Context) {
             isPlaying = true
 
             prefetchJob?.cancel()
+            autoAlignLyricsJob?.cancel()
             playJob?.cancel()
             demoSynthJob?.cancel()
             demoSynthJob = null
+            BypassChunkedDataSource.bumpPrewarmGeneration()
 
-            if (!preserveRetryState) {
-                recordRecentTrack(track)
-                refreshCoverAndLyrics(track)
+            if (!isNaturalCrossfade && !preserveRetryState && prevTrack != null && prevTrack.id != track.id) {
+                exoPlayer.pause()
             }
 
             if (track.isDemo) {
+                if (!preserveRetryState) {
+                    recordRecentTrack(track)
+                    refreshCoverAndLyrics(track)
+                }
                 exoPlayer.stop()
                 startDemoSynthPlayback(track)
                 return@runOnMain
             }
 
-            val offlineFile = offlineFileFor(track.id).takeIf { it.exists() && it.length() > 16 * 1024L }
             val qual = streamQuality
-            val preResolvedUrl = if (offlineFile == null && !preserveRetryState && !forceFallbackSource) {
+            val knownOffline = isTrackDownloaded(track.id)
+            val preResolvedUrl = if (!knownOffline && !preserveRetryState && !forceFallbackSource) {
                 MusicSourceRouter.peekCachedStreamUrl(track, qual)
             } else null
-            val alreadyWarmInCache = offlineFile != null || (!preserveRetryState && !forceFallbackSource && isTrackCachedOnDisk(track.id, qual))
 
-            isLoadingTrack = !alreadyWarmInCache
+            if (!preserveRetryState) {
+                recordRecentTrack(track)
+                if (knownOffline || preResolvedUrl != null) {
+                    refreshCoverAndLyrics(track)
+                }
+            }
+
+            isLoadingTrack = !knownOffline && preResolvedUrl == null
+
+            val nowMs = System.currentTimeMillis()
+            val prevSwitchAtMs = lastTrackSwitchAtMs
+            lastTrackSwitchAtMs = nowMs
 
             playJob = scope.launch {
-                if (!preResolvedUrl.isNullOrBlank()) {
+                val debounceMs = computeSkipDebounceMs(nowMs, prevSwitchAtMs, knownOffline || preResolvedUrl != null)
+                if (debounceMs > 0L) delay(debounceMs)
+                if (playSessionToken != myToken) return@launch
+
+                val offlineFile = withContext(Dispatchers.IO) {
+                    offlineFileFor(track.id).takeIf { it.exists() && it.length() > 16 * 1024L }
+                }
+                if (playSessionToken != myToken) return@launch
+
+                if (offlineFile != null) {
+                    isLoadingTrack = false
+                } else if (!preResolvedUrl.isNullOrBlank()) {
                     BypassChunkedDataSource.prewarmUrlAsync(preResolvedUrl)
                 }
-                delay(if (offlineFile != null || preResolvedUrl != null) 0L else 10L)
-                if (playSessionToken != myToken) return@launch
 
                 var directUrl = if (offlineFile != null) null
                 else preResolvedUrl ?: MusicSourceRouter.resolveStreamUrlWithFallback(
@@ -6642,7 +6864,7 @@ class ZAudioController(context: Context) {
 
                 // Если в фоне кратковременно моргнула сеть — 1 быстрый повтор запроса URL (включая умный Fallback!)
                 if (offlineFile == null && directUrl.isNullOrBlank()) {
-                    delay(900L)
+                    delay(220L)
                     if (playSessionToken != myToken) return@launch
                     MusicSourceRouter.invalidateCachedStreamUrl(track.id)
                     directUrl = MusicSourceRouter.resolveStreamUrlWithFallback(
@@ -6661,7 +6883,7 @@ class ZAudioController(context: Context) {
                     if (consecutiveErrorSkips < 4 && playQueue.size > 1) {
                         consecutiveErrorSkips++
                         showToast("Поток недоступен, переключаем...")
-                        delay(600L)
+                        delay(450L)
                         if (playSessionToken == myToken) playNext()
                     } else {
                         consecutiveErrorSkips = 0
@@ -6692,6 +6914,15 @@ class ZAudioController(context: Context) {
                 exoPlayer.prepare()
                 exoPlayer.play()
 
+                if (!preserveRetryState && offlineFile == null && preResolvedUrl == null) {
+                    scope.launch {
+                        delay(250L)
+                        if (playSessionToken == myToken) {
+                            refreshCoverAndLyrics(track)
+                        }
+                    }
+                }
+
                 if (!preserveRetryState && isWaveActive && userProfile.isAuthorized) {
                     val stId = activeStationId
                     val bId = waveBatchId
@@ -6699,10 +6930,13 @@ class ZAudioController(context: Context) {
                         YandexMusicApi.sendRotorFeedback(oauthToken, stId, "trackStarted", track.id, bId)
                     }
                 }
-            }
 
-            if (isWaveActive && index >= playQueue.size - 6) {
-                appendMoreWaveTracksInBackground()
+                if (isWaveActive && index >= playQueue.size - 6) {
+                    delay(400L)
+                    if (playSessionToken == myToken) {
+                        appendMoreWaveTracksInBackground()
+                    }
+                }
             }
         }
     }
@@ -7704,6 +7938,25 @@ class ZAudioController(context: Context) {
     companion object {
         private const val HEAD_PREWARM_BYTES = 96L * 1024L
         private const val MIN_INSTANT_CACHE_BYTES = 48L * 1024L
+
+        internal fun resolveWaveRelaunchStation(
+            waveAllPlatformsMix: Boolean,
+            activeStationId: String
+        ): String = when {
+            waveAllPlatformsMix -> "smart:collection"
+            activeStationId == "smart:collection" || activeStationId.isBlank() -> "user:onyourwave"
+            else -> activeStationId
+        }
+
+        internal fun computeSkipDebounceMs(
+            nowMs: Long,
+            lastSwitchAtMs: Long,
+            hasInstantSource: Boolean
+        ): Long = when {
+            hasInstantSource -> 0L
+            lastSwitchAtMs > 0L && (nowMs - lastSwitchAtMs) in 0L..349L -> 90L
+            else -> 10L
+        }
 
         /**
          * Zero-allocation ASCII sanitizer matching `id.substringBefore(":").replace(Regex("[^a-zA-Z0-9_-]"), "_")`.

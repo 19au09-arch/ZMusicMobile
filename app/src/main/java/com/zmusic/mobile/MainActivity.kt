@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (::audioController.isInitialized) {
             audioController.onAppResumedForLocalMusic()
+            audioController.onAppResumedForPendingUpdate()
         }
     }
 

@@ -137,4 +137,68 @@ class AudioWaveformLyricsAlignerTest {
         assertTrue("Line 4 expected >= 59.0s, got ${vocals[4].timeSec}", vocals[4].timeSec >= 59.0f)
         assertTrue("Expected ♪ drop marker in plain alignment", lines.any { it.isInstrumental && it.timeSec in 38.0f..60.0f })
     }
+
+    @Test
+    fun normalTrackWithImmediateVocalsDoesNotCreateFakeLongIntro() {
+        val frames = 900 // 90.0s @ 10 Hz
+        val mid = FloatArray(frames)
+        val side = FloatArray(frames)
+        val bass = FloatArray(frames)
+        for (i in 0 until frames) {
+            val t = i * 0.1f
+            bass[i] = 1400f
+            side[i] = 350f
+            mid[i] = if (t >= 1.5f) 3200f else 180f
+        }
+        val profile = AudioWaveformLyricsAligner.buildNormalizedVocalCurve(mid, side, bass, hasStereoSide = true)
+        val lines = listOf(
+            LyricLine(1.5f, "Opening line one"),
+            LyricLine(4.5f, "Opening line two"),
+            LyricLine(7.5f, "Opening line three"),
+            LyricLine(10.5f, "Opening line four"),
+            LyricLine(13.5f, "Chorus line five"),
+            LyricLine(16.5f, "Chorus line six"),
+            LyricLine(19.5f, "Chorus line seven"),
+            LyricLine(22.5f, "Chorus line eight")
+        )
+        val normalProfile = YandexMusicApi.detectLyricsTempoProfile("Regular Pop Song")
+        val aligned = AudioWaveformLyricsAligner.alignSyncedLyricsToProfile(lines, profile, normalProfile)
+        if (aligned != null) {
+            val firstVocal = aligned.first { !it.isInstrumental }
+            assertTrue("Expected first vocal near 1.5s, got ${firstVocal.timeSec}", firstVocal.timeSec in 0.5f..3.5f)
+        }
+    }
+
+    @Test
+    fun plainTextAlignerStartsEarlyWhenVocalsBeginImmediately() {
+        val frames = 800 // 80.0s @ 10 Hz
+        val mid = FloatArray(frames)
+        val side = FloatArray(frames)
+        val bass = FloatArray(frames)
+        for (i in 0 until frames) {
+            val t = i * 0.1f
+            bass[i] = 1100f
+            side[i] = 400f
+            mid[i] = when {
+                t < 1.5f -> 150f
+                t < 25.0f -> 1400f // gentle opening verse (~0.35 normalized)
+                else -> 3200f      // louder chorus
+            }
+        }
+        val profile = AudioWaveformLyricsAligner.buildNormalizedVocalCurve(mid, side, bass, hasStereoSide = true)
+        val plain = """
+            Gentle verse one
+            Gentle verse two
+            Gentle verse three
+            Gentle verse four
+            Loud chorus five
+            Loud chorus six
+            Loud chorus seven
+            Loud chorus eight
+        """.trimIndent()
+        val aligned = AudioWaveformLyricsAligner.alignPlainTextToProfile(plain, profile)
+        assertNotNull(aligned)
+        val firstVocal = (aligned ?: emptyList()).first { !it.isInstrumental }
+        assertTrue("Expected gentle verse start <= 4.0s, got ${firstVocal.timeSec}", firstVocal.timeSec <= 4.0f)
+    }
 }

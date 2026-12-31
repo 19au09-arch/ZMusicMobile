@@ -6,8 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -74,6 +77,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -121,9 +125,13 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import com.zmusic.mobile.R
 import com.zmusic.mobile.model.MusicSource
 import com.zmusic.mobile.model.TrackItem
 import com.zmusic.mobile.model.splitTrackArtists
+import com.zmusic.mobile.network.GitHubReleaseInfo
+import com.zmusic.mobile.network.GitHubUpdater
 import com.zmusic.mobile.player.ZAudioController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1776,6 +1784,331 @@ fun EditTrackSubSheet(
             modifier = Modifier.fillMaxWidth().height(48.dp)
         ) {
             Text("Сохранить изменения", fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+fun UpdateAvailableModal(
+    ctrl: ZAudioController,
+    release: GitHubReleaseInfo
+) {
+    val accent = rememberSmoothAccent(ctrl.uiAccentColor, durationMs = 600)
+    val onAccent = contentColorOnAccent(accent)
+    val cleanNotes = remember(release.releaseNotes) {
+        GitHubUpdater.cleanReleaseNotesForDisplay(release.releaseNotes)
+    }
+    val sizeLabel = remember(release.apkSizeBytes) {
+        if (release.apkSizeBytes > 0L) {
+            String.format(java.util.Locale.US, "%.1f МБ", release.apkSizeBytes / (1024f * 1024f))
+        } else ""
+    }
+    val animatedProgress by animateFloatAsState(
+        targetValue = ctrl.githubUpdateProgress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 160),
+        label = "otaProgress"
+    )
+    val isDownloading = ctrl.githubUpdateDownloading
+    val isReady = ctrl.hasReadyUpdateApk
+    val isAwaitingPerm = ctrl.githubUpdateAwaitingPermission
+    val errorText = ctrl.githubUpdateError
+
+    BackHandler(enabled = !isDownloading) {
+        ctrl.dismissUpdateSheet(rememberLater = false)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xB806080E))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                if (!isDownloading) {
+                    ctrl.dismissUpdateSheet(rememberLater = false)
+                }
+            },
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+                .liquidGlass(
+                    shape = RoundedCornerShape(26.dp),
+                    tint = Color(0xFF141824),
+                    alphaTop = 0.90f,
+                    alphaBottom = 0.80f,
+                    borderAlphaTop = 0.48f,
+                    borderAlphaBottom = 0.16f,
+                    accentGlow = accent
+                )
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {}
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Заголовок и версия
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_arthas_brand_badge),
+                    contentDescription = "ZMusic",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(13.dp))
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Доступно обновление",
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(accent.copy(alpha = 0.18f))
+                                .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                "v${GitHubUpdater.currentVersionName()} → ${release.versionTag}",
+                                color = accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                        if (sizeLabel.isNotEmpty()) {
+                            Text(
+                                sizeLabel,
+                                color = YandexColors.TextSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Что нового
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0x660B0E16))
+                    .border(1.dp, Color(0x1EFFFFFF), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    "ЧТО НОВОГО",
+                    color = Color(0xFF9AA4BC),
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 180.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = cleanNotes.ifBlank {
+                            "Новые улучшения интерфейса, стабильности и скорости работы ZMusic"
+                        },
+                        color = Color(0xFFE4E9F5),
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp
+                    )
+                }
+            }
+
+            // Строка доверия
+            Text(
+                "✓ Авто-бэкап библиотеки • Проверка SHA-256 и подписи",
+                color = Color(0xFF9FB0C9),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            )
+
+            // Прогресс скачивания / ожидание разрешения / ошибка
+            AnimatedVisibility(visible = isDownloading || (isReady && errorText == null)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            ctrl.githubUpdateStage.ifBlank { "Подготовка..." },
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (ctrl.githubUpdateSpeedText.isNotEmpty()) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                ctrl.githubUpdateSpeedText,
+                                color = accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { animatedProgress },
+                        color = accent,
+                        trackColor = Color(0x28FFFFFF),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = isAwaitingPerm) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        "Включите «Разрешить установку» для ZMusic и нажмите «Назад» — установка продолжится автоматически",
+                        color = Color(0xFFEAF6FF),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = errorText != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0x5536141C))
+                        .border(1.dp, Color(0x66FF5A52), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        errorText.orEmpty(),
+                        color = Color(0xFFFFB4AE),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0x33FFFFFF),
+                        border = BorderStroke(1.dp, Color(0x38FFFFFF)),
+                        modifier = Modifier.bounceClick(pressedScale = 0.95f) {
+                            ctrl.openGitHubReleaseInBrowserFallback()
+                        }
+                    ) {
+                        Text(
+                            "Скачать через браузер ↗",
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            // Кнопки действия
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .liquidGlass(
+                            shape = RoundedCornerShape(14.dp),
+                            tint = Color(0xFF1D2232),
+                            alphaTop = 0.72f,
+                            alphaBottom = 0.52f,
+                            borderAlphaTop = 0.34f,
+                            borderAlphaBottom = 0.12f
+                        )
+                        .bounceClick(pressedScale = 0.96f) {
+                            if (isDownloading) {
+                                ctrl.cancelGitHubUpdateDownload()
+                            } else {
+                                ctrl.dismissUpdateSheet(rememberLater = true)
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (isDownloading) "Отмена" else "Позже",
+                        color = Color(0xFFDCE2F2),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                val primaryLabel = when {
+                    isDownloading -> "Загрузка ${(animatedProgress * 100).toInt()}%"
+                    isAwaitingPerm -> "Выдать право"
+                    isReady -> "Установить"
+                    errorText != null -> "Повторить"
+                    else -> "Обновить сейчас"
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (isDownloading) accent.copy(alpha = 0.55f) else accent)
+                        .then(
+                            if (!isDownloading) {
+                                Modifier.bounceClick(pressedScale = 0.96f) {
+                                    ctrl.downloadAndInstallGitHubUpdate()
+                                }
+                            } else Modifier
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        primaryLabel,
+                        color = onAccent,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                }
+            }
         }
     }
 }

@@ -38,7 +38,7 @@ import kotlin.math.sqrt
  */
 object AudioWaveformLyricsAligner {
 
-    const val WAVEFORM_ALIGNED_TAG = "[re:zmusic-waveform-v1]"
+    const val WAVEFORM_ALIGNED_TAG = "[re:zmusic-waveform-v2]"
     const val RESCALED_LRC_TAG = "[re:zmusic-rescaled]"
     const val PLAIN_AUTOSYNC_TAG = "[re:zmusic-plain-autosync]"
 
@@ -133,8 +133,11 @@ object AudioWaveformLyricsAligner {
     fun shouldAutoAlign(track: TrackItem, rawLyrics: String): Boolean {
         if (track.isDemo || rawLyrics.isBlank()) return false
         if (rawLyrics.contains(WAVEFORM_ALIGNED_TAG, ignoreCase = true)) return false
+        if (YandexMusicApi.isMashupTrack(track.title, track.artist)) return false
         val low = rawLyrics.lowercase(Locale.ROOT)
-        if (low.contains("загрузка текста") || low.contains("недоступен") || low.contains("не найден")) return false
+        if (low.contains("загрузка текста") || low.contains("недоступен") || low.contains("не найден") ||
+            low.contains("мэшап") || low.contains("ии-текст")
+        ) return false
         if (rawLyrics.contains(PLAIN_AUTOSYNC_TAG, ignoreCase = true) ||
             rawLyrics.contains(RESCALED_LRC_TAG, ignoreCase = true)
         ) {
@@ -198,14 +201,16 @@ object AudioWaveformLyricsAligner {
 
         val sorted = smoothed.copyOf()
         sorted.sort()
-        val p18 = sorted[((n - 1) * 0.18f).toInt().coerceIn(0, n - 1)]
+        val p05 = sorted[((n - 1) * 0.05f).toInt().coerceIn(0, n - 1)]
         val p88 = sorted[((n - 1) * 0.88f).toInt().coerceIn(0, n - 1)]
-        val contrast = if (p88 > 1e-4f) ((p88 - p18) / (p88 + 1e-3f)).coerceIn(0f, 1f) else 0f
-        val span = (p88 - p18).coerceAtLeast(1e-3f)
+        // Ограничиваем шумовой пол долей от p88, чтобы тихий первый куплет в плотных треках не обнулялся как «вступление»
+        val noiseFloor = min(p05, p88 * 0.10f)
+        val contrast = if (p88 > 1e-4f) ((p88 - noiseFloor) / (p88 + 1e-3f)).coerceIn(0f, 1f) else 0f
+        val span = (p88 - noiseFloor).coerceAtLeast(1e-3f)
 
         val prob = FloatArray(n)
         for (i in 0 until n) {
-            prob[i] = ((smoothed[i] - p18) / span).coerceIn(0f, 1f)
+            prob[i] = ((smoothed[i] - noiseFloor) / span).coerceIn(0f, 1f)
         }
         return AudioVocalProfile(
             vocalProb = prob,
@@ -378,16 +383,24 @@ object AudioWaveformLyricsAligner {
             val dp = Array(fitCount) { FloatArray(maxGrid) { Float.NEGATIVE_INFINITY } }
             val back = Array(fitCount) { IntArray(maxGrid) { -1 } }
 
-            // Инициализация первой строфы m = 0 (поиск истинного входа вокала после вступления)
+            // Инициализация первой строфы m = 0 (поиск входа вокала без ложного удлинения вступления!)
             val d0 = durs[0]
             val maxS0 = min(60f, (trackDur - suffixMin[0]).coerceAtLeast(0f))
             val maxG0 = ((maxS0 / gridStep).toInt()).coerceIn(0, maxGrid - 1)
+            val expIntro = stanzas[0].origStartSec * alpha
+            val introPenaltyWeight = if (tempoProfile.kind == YandexMusicApi.LyricsTempoKind.NORMAL && !tempoProfile.hasClubIntro) {
+                0.25f
+            } else {
+                0.025f
+            }
             for (g in 0..maxG0) {
                 val s0 = g * gridStep
                 val vMean = meanInterval(pref, profile.frameSec, s0, s0 + d0)
-                val introSilence = if (s0 >= 0.6f) (1f - meanInterval(pref, profile.frameSec, 0f, s0)) * min(s0, 28f) else 0f
+                val introVocal = if (s0 >= 0.6f) meanInterval(pref, profile.frameSec, 0f, s0) else 0f
+                val introBalance = if (s0 >= 0.6f) (0.30f - introVocal) * min(s0, 24f) else 0f
                 val onset = onsetStrength(pref, profile.frameSec, s0)
-                dp[0][g] = vMean * d0 + 0.45f * introSilence + onset * 2.2f
+                val introAnchorPenalty = abs(s0 - expIntro) * introPenaltyWeight
+                dp[0][g] = vMean * d0 + 0.55f * introBalance + onset * 1.8f - introAnchorPenalty
             }
 
             // Переходы m - 1 -> m с эластичными паузами на инструментальных дропах
@@ -419,8 +432,8 @@ object AudioWaveformLyricsAligner {
                         val ePrev = gPrev * gridStep + dPrev
                         val actGap = sCur - ePrev
                         val gapVocal = meanInterval(pref, profile.frameSec, ePrev, sCur)
-                        val pauseBonus = if (actGap >= 1.5f) {
-                            (0.52f - gapVocal) * min(actGap, 26f) * 0.38f
+                        val pauseBonus = if (actGap >= 2.0f) {
+                            (0.26f - gapVocal) * min(actGap, 24f) * 0.34f
                         } else 0f
                         val gapElasticPenalty = abs(actGap - expGap) * (0.045f + 0.22f * gapVocal)
                         val cand = prevScore + pauseBonus - gapElasticPenalty
@@ -580,7 +593,7 @@ object AudioWaveformLyricsAligner {
         val origHit = computeLinesVocalHitScore(lines, pref, profile.frameSec, trackDur)
         val alignedHit = computeLinesVocalHitScore(aligned, pref, profile.frameSec, trackDur)
         val isModified = tempoProfile.kind != YandexMusicApi.LyricsTempoKind.NORMAL || tempoProfile.hasClubIntro
-        return if (isModified || alignedHit >= origHit + 0.04f) {
+        return if (isModified || (origHit < 0.28f && alignedHit >= origHit + 0.12f)) {
             aligned.sortedBy { it.timeSec }
         } else {
             null
@@ -603,7 +616,7 @@ object AudioWaveformLyricsAligner {
             .filter { it.isNotBlank() && !it.startsWith("[") && it != "♪" && it != "♫" }
         if (rawLines.size < 4) return null
 
-        val enterThresh = 0.38f
+        val enterThresh = 0.25f
         val bridgeFrames = (1.5f / profile.frameSec).roundToInt().coerceAtLeast(1)
         val minIslandFrames = (1.6f / profile.frameSec).roundToInt().coerceAtLeast(2)
 

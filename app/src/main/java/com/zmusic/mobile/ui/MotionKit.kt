@@ -19,9 +19,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -697,8 +700,66 @@ fun LiveEqualizerBars(
 }
 
 /**
- * Плавная строка караоке: масштабирование идёт через graphicsLayer (0 дёрганий текста и скролла).
+ * Анимированные точки проигрыша в стиле Яндекс Музыки.
  */
+@Composable
+fun YandexInstrumentalDots(
+    isActive: Boolean,
+    accentColor: Color = Color.White,
+    modifier: Modifier = Modifier
+) {
+    if (!isActive) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            repeat(3) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.28f))
+                )
+            }
+        }
+        return
+    }
+    val inf = rememberInfiniteTransition(label = "yandexInstrDots")
+    val phase by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "yandexInstrPhase"
+    )
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for (i in 0 until 3) {
+            val dist = kotlin.math.abs(phase - (i + 0.5f)).let { d -> kotlin.math.min(d, 3f - d) }
+            val bump = (1f - (dist / 0.9f)).coerceIn(0f, 1f)
+            val dotScale = 0.85f + bump * 0.40f
+            val dotAlpha = 0.34f + bump * 0.66f
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .graphicsLayer {
+                        scaleX = dotScale
+                        scaleY = dotScale
+                        alpha = dotAlpha
+                    }
+                    .clip(CircleShape)
+                    .background(accentColor)
+            )
+        }
+    }
+}
+
 @Composable
 fun SmoothKaraokeLine(
     text: String,
@@ -708,22 +769,41 @@ fun SmoothKaraokeLine(
     baseFontSize: TextUnit = 16.sp,
     enabled: Boolean,
     translatedText: String? = null,
+    isInstrumental: Boolean = false,
     onClick: () -> Unit
 ) {
     val scale by animateFloatAsState(
-        targetValue = if (isActive) 1.045f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 340f),
+        targetValue = if (isActive) 1.035f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.84f, stiffness = 320f),
         label = "lyricScale"
     )
     val color by animateColorAsState(
         targetValue = when {
             isActive -> activeColor
-            isPast -> Color(0x55FFFFFF)
-            else -> Color(0x9EFFFFFF)
+            isPast -> Color(0x48FFFFFF)
+            else -> Color(0x96FFFFFF)
         },
-        animationSpec = tween(260),
+        animationSpec = tween(durationMillis = 300, easing = VelvetOpenEase),
         label = "lyricColor"
     )
+
+    if (isInstrumental) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(vertical = 8.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            YandexInstrumentalDots(
+                isActive = isActive,
+                accentColor = activeColor
+            )
+        }
+        return
+    }
+
     val showSub = !translatedText.isNullOrBlank() && !translatedText.equals(text, ignoreCase = true)
 
     val mod = Modifier
@@ -744,7 +824,7 @@ fun SmoothKaraokeLine(
                 isPast -> Color(0x46B8C8DF)
                 else -> Color(0x72C2D2E8)
             },
-            animationSpec = tween(260),
+            animationSpec = tween(durationMillis = 300, easing = VelvetOpenEase),
             label = "lyricSubColor"
         )
         Column(modifier = mod) {
@@ -752,13 +832,14 @@ fun SmoothKaraokeLine(
                 text = text,
                 color = color,
                 fontSize = baseFontSize,
-                lineHeight = baseFontSize * 1.28f,
+                lineHeight = baseFontSize * 1.32f,
+                letterSpacing = (-0.2).sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
                 text = translatedText.orEmpty(),
                 color = subColor,
-                fontSize = baseFontSize * 0.78f,
+                fontSize = baseFontSize * 0.74f,
                 lineHeight = baseFontSize * 1.08f,
                 fontWeight = FontWeight.Medium
             )
@@ -768,7 +849,8 @@ fun SmoothKaraokeLine(
             text = text,
             color = color,
             fontSize = baseFontSize,
-            lineHeight = baseFontSize * 1.32f,
+            lineHeight = baseFontSize * 1.34f,
+            letterSpacing = (-0.2).sp,
             fontWeight = FontWeight.Bold,
             modifier = mod
         )

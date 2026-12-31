@@ -6,6 +6,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.zmusic.mobile.BuildConfig
 import kotlinx.coroutines.CancellationException
@@ -18,7 +19,10 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class GitHubReleaseInfo(
@@ -46,6 +50,11 @@ sealed class ApkVerificationResult {
     data class Invalid(val reason: String) : ApkVerificationResult()
 }
 
+sealed class ApkDownloadResult {
+    data class Ready(val apkFile: File, val sha256Hex: String) : ApkDownloadResult()
+    data class Failed(val reason: String, val isSignatureMismatch: Boolean = false) : ApkDownloadResult()
+}
+
 /**
  * Автообновление ZMusic Mobile через GitHub Releases (`19au09-arch/ZMusicMobile`).
  * Ищет последний релиз с прикреплённым `.apk`, сравнивает semver с BuildConfig.VERSION_NAME,
@@ -53,12 +62,51 @@ sealed class ApkVerificationResult {
  */
 object GitHubUpdater {
     const val DEFAULT_REPO = "19au09-arch/ZMusicMobile"
+    val FALLBACK_REPOS: List<String> = listOf("19au09-arch/ZMusic")
 
     private const val MIN_APK_BYTES = 256 * 1024L
     private const val MAX_CHECKSUM_BYTES = 64 * 1024
+    private const val MAX_ATOM_ENTRIES_TO_CHECK = 6
+
+    internal data class AtomReleaseEntry(
+        val tag: String,
+        val title: String,
+        val htmlUrl: String,
+        val notes: String
+    )
+
+    internal data class ParsedWebAsset(
+        val fileName: String,
+        val downloadUrl: String,
+        val sizeBytes: Long,
+        val sha256: String?
+    )
+
+    private data class CachedApiResponse(
+        val etag: String,
+        val body: String
+    )
+
+    private val apiEtagCache = ConcurrentHashMap<String, CachedApiResponse>()
 
     private val PURE_HEX64_REGEX = Regex("""^[0-9a-fA-F]{64}$""")
     private val LABELED_SHA256_REGEX = Regex("""(?i)\bsha-?256[:=\s]+([0-9a-f]{64})\b""")
+    private val INLINE_SHA256_DIGEST_REGEX = Regex("""(?i)\bsha256:([0-9a-f]{64})\b""")
+
+    private val XML_ENTITY_REGEX = Regex("""&(#[xX][0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);""")
+    private val ATOM_ENTRY_REGEX = Regex("""<entry\b[^>]*>([\s\S]*?)</entry>""", RegexOption.IGNORE_CASE)
+    private val ATOM_LINK_HREF_REGEX = Regex("""<link\b[^>]*\bhref="([^"]+)"[^>]*>""", RegexOption.IGNORE_CASE)
+    private val ATOM_TITLE_REGEX = Regex("""<title\b[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
+    private val ATOM_CONTENT_REGEX = Regex("""<content\b[^>]*>([\s\S]*?)</content>""", RegexOption.IGNORE_CASE)
+    private val ATOM_ID_REGEX = Regex("""<id\b[^>]*>([\s\S]*?)</id>""", RegexOption.IGNORE_CASE)
+
+    private val HTML_LI_REGEX = Regex("""<li\b[^>]*>([\s\S]*?)</li>""", RegexOption.IGNORE_CASE)
+    private val ASSET_DOWNLOAD_HREF_REGEX = Regex("""href="([^"]*/releases/download/[^"]+)"""", RegexOption.IGNORE_CASE)
+    private val HTML_SVG_REGEX = Regex("""<svg\b[^>]*>[\s\S]*?</svg>""", RegexOption.IGNORE_CASE)
+    private val HTML_BREAK_TAG_REGEX = Regex("""<(?:br\s*/?|/p|/li|/div|/h[1-6])>""", RegexOption.IGNORE_CASE)
+    private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+    private val HUMAN_SIZE_REGEX = Regex("""(?i)(?<![a-z0-9.])(\d+(?:[.,]\d+)?)\s*(bytes?|kib|kb|mib|mb|gib|gb)\b""")
+    private val HUMAN_SIZE_BYTES_SHORT_REGEX = Regex("""(?<![a-z0-9.])(\d+)\s+B\b""")
 
     private val TRUSTED_RELEASE_HOSTS = setOf(
         "github.com",
@@ -66,6 +114,200 @@ object GitHubUpdater {
         "release-assets.githubusercontent.com",
         "github-releases.githubusercontent.com"
     )
+
+    internal fun unescapeXmlEntities(raw: String): String {
+        if (!raw.contains('&')) return raw
+        return XML_ENTITY_REGEX.replace(raw) { m ->
+            when (val token = m.groupValues[1]) {
+                "amp" -> "&"
+                "lt" -> "<"
+                "gt" -> ">"
+                "quot" -> "\""
+                "apos" -> "'"
+                else -> {
+                    val code = if (token.startsWith("#x", ignoreCase = true)) {
+                        token.substring(2).toIntOrNull(16)
+                    } else if (token.startsWith("#")) {
+                        token.substring(1).toIntOrNull(10)
+                    } else null
+                    if (code != null && code in 1..0x10FFFF) {
+                        String(Character.toChars(code))
+                    } else {
+                        m.value
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun parseHumanSizeToBytes(text: String): Long {
+        if (text.isBlank()) return 0L
+        val cleaned = INLINE_SHA256_DIGEST_REGEX.replace(text, " ")
+        val match = HUMAN_SIZE_REGEX.find(cleaned)
+        if (match != null) {
+            val number = match.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return 0L
+            val multiplier = when (match.groupValues[2].lowercase()) {
+                "b", "byte", "bytes" -> 1.0
+                "kb", "kib" -> 1024.0
+                "mb", "mib" -> 1024.0 * 1024.0
+                "gb", "gib" -> 1024.0 * 1024.0 * 1024.0
+                else -> return 0L
+            }
+            return (number * multiplier).toLong().coerceAtLeast(0L)
+        }
+        val shortMatch = HUMAN_SIZE_BYTES_SHORT_REGEX.find(cleaned) ?: return 0L
+        return shortMatch.groupValues[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
+    private fun safeUrlDecode(raw: String): String {
+        return try {
+            URLDecoder.decode(raw, "UTF-8")
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
+    internal fun parseAtomReleaseEntries(atomXml: String): List<AtomReleaseEntry> {
+        if (atomXml.isBlank()) return emptyList()
+        val result = mutableListOf<AtomReleaseEntry>()
+        for (entryMatch in ATOM_ENTRY_REGEX.findAll(atomXml)) {
+            val block = entryMatch.groupValues[1]
+            val links = ATOM_LINK_HREF_REGEX.findAll(block).map { unescapeXmlEntities(it.groupValues[1].trim()) }.toList()
+            val htmlUrl = links.firstOrNull { it.contains("/releases/tag/") } ?: links.firstOrNull().orEmpty()
+            val tagFromLink = htmlUrl
+                .substringAfter("/releases/tag/", "")
+                .substringBefore('?')
+                .substringBefore('#')
+                .trim('/')
+                .let { if (it.isNotEmpty()) safeUrlDecode(it) else "" }
+            val tagFromId = ATOM_ID_REGEX.find(block)?.groupValues?.get(1)
+                ?.let { unescapeXmlEntities(it).trim().substringAfterLast('/').trim() }
+                .orEmpty()
+            val tag = tagFromLink.ifBlank { tagFromId }
+            if (tag.isBlank()) continue
+
+            val title = ATOM_TITLE_REGEX.find(block)?.groupValues?.get(1)
+                ?.let { unescapeXmlEntities(it).trim() }
+                .orEmpty()
+            val rawNotes = ATOM_CONTENT_REGEX.find(block)?.groupValues?.get(1)
+                ?.let { unescapeXmlEntities(it) }
+                .orEmpty()
+            val cleanedNotes = HTML_TAG_REGEX.replace(
+                HTML_BREAK_TAG_REGEX.replace(rawNotes, "\n"),
+                ""
+            )
+                .lines()
+                .map { it.trim().replace(Regex("""[ \t]{2,}"""), " ") }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+                .trim()
+            val notes = if (cleanedNotes.equals("No content.", ignoreCase = true)) "" else cleanedNotes
+
+            result.add(
+                AtomReleaseEntry(
+                    tag = tag,
+                    title = title,
+                    htmlUrl = htmlUrl,
+                    notes = notes
+                )
+            )
+        }
+        return result
+    }
+
+    internal fun parseExpandedAssetsHtml(html: String): List<ParsedWebAsset> {
+        if (html.isBlank()) return emptyList()
+        val result = mutableListOf<ParsedWebAsset>()
+        for (liMatch in HTML_LI_REGEX.findAll(html)) {
+            val block = liMatch.groupValues[1]
+            val rawHref = ASSET_DOWNLOAD_HREF_REGEX.find(block)?.groupValues?.get(1)
+                ?.let { unescapeXmlEntities(it).trim() }
+                ?: continue
+            val fullUrl = when {
+                rawHref.startsWith("/") -> "https://github.com$rawHref"
+                else -> rawHref
+            }
+            if (!isTrustedGitHubReleaseUrl(fullUrl)) continue
+
+            val fileNamePart = fullUrl
+                .substringBefore('?')
+                .substringBefore('#')
+                .substringAfterLast('/')
+            val fileName = safeUrlDecode(fileNamePart).trim()
+            if (fileName.isEmpty()) continue
+
+            val sha256 = INLINE_SHA256_DIGEST_REGEX.find(block)?.groupValues?.get(1)?.lowercase()
+            val textOnly = unescapeXmlEntities(
+                HTML_TAG_REGEX.replace(HTML_SVG_REGEX.replace(block, " "), " ")
+            )
+            val sizeBytes = parseHumanSizeToBytes(textOnly)
+
+            result.add(
+                ParsedWebAsset(
+                    fileName = fileName,
+                    downloadUrl = fullUrl,
+                    sizeBytes = sizeBytes,
+                    sha256 = sha256
+                )
+            )
+        }
+        return result
+    }
+
+    internal fun selectBestApkIndex(
+        fileNames: List<String>,
+        preferDebug: Boolean = BuildConfig.DEBUG
+    ): Int {
+        var bestIndex = -1
+        var bestScore = Int.MIN_VALUE
+        for (i in fileNames.indices) {
+            val lower = fileNames[i].trim().lowercase()
+            if (!lower.endsWith(".apk")) continue
+            val isDebugApk = lower.contains("debug")
+            var score = 0
+            if (isDebugApk == preferDebug) score += 4
+            if (lower.contains("zmusic")) score += 2
+            if (lower.contains("release")) score += 1
+            if (score > bestScore) {
+                bestScore = score
+                bestIndex = i
+            }
+        }
+        return bestIndex
+    }
+
+    private fun findChecksumAssetUrl(
+        apkFileName: String,
+        candidates: List<Pair<String, String>>
+    ): String? {
+        val exactName = "${apkFileName.lowercase()}.sha256"
+        val exactSumName = "${apkFileName.lowercase()}.sha256sum"
+        var fallbackAssetUrl: String? = null
+        for ((rawName, rawUrl) in candidates) {
+            val aName = rawName.trim().lowercase()
+            val aUrl = rawUrl.trim()
+            if (!isTrustedGitHubReleaseUrl(aUrl)) continue
+            if (aName == exactName || aName == exactSumName) {
+                return aUrl
+            }
+            if (fallbackAssetUrl == null && (
+                    aName.endsWith(".sha256") ||
+                        aName.endsWith(".sha256sum") ||
+                        aName == "checksums.txt" ||
+                        aName == "sha256sums.txt"
+                    )
+            ) {
+                fallbackAssetUrl = aUrl
+            }
+        }
+        return fallbackAssetUrl
+    }
+
+    private fun encodeTagForPath(tag: String): String {
+        return URLEncoder.encode(tag, "UTF-8")
+            .replace("+", "%20")
+            .replace("%2F", "/")
+    }
 
     internal fun isTrustedGitHubReleaseUrl(url: String): Boolean {
         return try {
@@ -320,40 +562,170 @@ object GitHubUpdater {
         return false
     }
 
-    suspend fun checkLatestRelease(repo: String = DEFAULT_REPO): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val cleanRepo = repo.trim().trim('/')
-        if (!cleanRepo.contains('/')) {
-            return@withContext UpdateCheckResult.Error("Некорректный GitHub-репозиторий: $cleanRepo")
-        }
-        try {
-            val req = Request.Builder()
-                .url("https://api.github.com/repos/$cleanRepo/releases?per_page=10")
-                .header("Accept", "application/vnd.github+json")
+    private fun checkRepoViaWebFeed(cleanRepo: String): UpdateCheckResult? {
+        return try {
+            val atomReq = Request.Builder()
+                .url("https://github.com/$cleanRepo/releases.atom")
+                .header("Accept", "application/atom+xml, application/xml;q=0.9, */*;q=0.8")
                 .header("User-Agent", "ZMusicMobile/${currentVersionName()}")
                 .get()
                 .build()
 
-            updaterHttpClient.newCall(req).execute().use { resp ->
-                if (resp.code == 403 || resp.code == 429) {
-                    return@withContext UpdateCheckResult.Error("Лимит GitHub API — попробуйте через пару минут")
-                }
+            val entries = updaterHttpClient.newCall(atomReq).execute().use { resp ->
                 if (resp.code == 404) {
-                    return@withContext UpdateCheckResult.UpToDate(
+                    return UpdateCheckResult.UpToDate(
                         currentVersionName(),
                         "",
                         "Релизы ещё не опубликованы в $cleanRepo"
                     )
                 }
                 if (!resp.isSuccessful) {
-                    return@withContext UpdateCheckResult.Error("GitHub API вернул HTTP ${resp.code}")
+                    return null
                 }
-                val body = resp.body?.string().orEmpty().trim()
+                val xml = resp.body?.string().orEmpty()
+                if (!xml.contains("<feed", ignoreCase = true)) {
+                    return null
+                }
+                parseAtomReleaseEntries(xml)
+            }
+
+            if (entries.isEmpty()) {
+                return UpdateCheckResult.UpToDate(
+                    currentVersionName(),
+                    "",
+                    "В репозитории пока нет релизов"
+                )
+            }
+
+            var latestAnyTag = ""
+            var anyExpandedFetchOk = false
+            val limit = minOf(entries.size, MAX_ATOM_ENTRIES_TO_CHECK)
+            for (i in 0 until limit) {
+                val entry = entries[i]
+                if (latestAnyTag.isBlank() && entry.tag.isNotBlank()) latestAnyTag = entry.tag
+
+                val assetsUrl = "https://github.com/$cleanRepo/releases/expanded_assets/${encodeTagForPath(entry.tag)}"
+                val assetsReq = Request.Builder()
+                    .url(assetsUrl)
+                    .header("Accept", "text/html, */*;q=0.8")
+                    .header("User-Agent", "ZMusicMobile/${currentVersionName()}")
+                    .get()
+                    .build()
+
+                val assets = try {
+                    updaterHttpClient.newCall(assetsReq).execute().use { resp ->
+                        if (!resp.isSuccessful) null
+                        else parseExpandedAssetsHtml(resp.body?.string().orEmpty())
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+
+                anyExpandedFetchOk = true
+                val chosenIndex = selectBestApkIndex(assets.map { it.fileName })
+                if (chosenIndex < 0) continue
+
+                val chosen = assets[chosenIndex]
+                val cleanVer = parseVersionTuple(entry.tag).joinToString(".")
+                val newer = isRemoteVersionNewer(entry.tag, currentVersionName())
+                val safeHtml = if (isTrustedGitHubReleaseUrl(entry.htmlUrl)) {
+                    entry.htmlUrl
+                } else {
+                    "https://github.com/$cleanRepo/releases"
+                }
+                val sha256AssetUrl = if (chosen.sha256 == null) {
+                    findChecksumAssetUrl(chosen.fileName, assets.map { it.fileName to it.downloadUrl })
+                } else null
+                val expectedSha256 = chosen.sha256 ?: extractSha256FromText(entry.notes, chosen.fileName)
+                val info = GitHubReleaseInfo(
+                    versionTag = entry.tag,
+                    cleanVersion = cleanVer,
+                    releaseName = entry.title.ifBlank { "ZMusic ${entry.tag}" },
+                    releaseNotes = entry.notes,
+                    apkDownloadUrl = chosen.downloadUrl,
+                    apkFileName = chosen.fileName,
+                    apkSizeBytes = chosen.sizeBytes,
+                    htmlUrl = safeHtml,
+                    isNewerThanCurrent = newer,
+                    expectedSha256 = expectedSha256,
+                    sha256AssetUrl = sha256AssetUrl
+                )
+                return if (newer) {
+                    UpdateCheckResult.UpdateAvailable(info)
+                } else {
+                    UpdateCheckResult.UpToDate(
+                        currentVersion = currentVersionName(),
+                        latestTag = info.versionTag,
+                        note = "У вас установлена последняя версия"
+                    )
+                }
+            }
+
+            if (!anyExpandedFetchOk) {
+                return null
+            }
+
+            UpdateCheckResult.UpToDate(
+                currentVersion = currentVersionName(),
+                latestTag = latestAnyTag,
+                note = if (latestAnyTag.isNotBlank()) {
+                    "На GitHub ($latestAnyTag) пока только ПК-сборка без APK"
+                } else {
+                    "APK-релизов на GitHub пока нет"
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun checkRepoViaRestApi(cleanRepo: String): UpdateCheckResult {
+        return try {
+            val cached = apiEtagCache[cleanRepo]
+            val reqBuilder = Request.Builder()
+                .url("https://api.github.com/repos/$cleanRepo/releases?per_page=10")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "ZMusicMobile/${currentVersionName()}")
+            if (cached != null) {
+                reqBuilder.header("If-None-Match", cached.etag)
+            }
+
+            updaterHttpClient.newCall(reqBuilder.get().build()).execute().use { resp ->
+                val body = when {
+                    resp.code == 304 && cached != null -> cached.body
+                    resp.code == 403 || resp.code == 429 -> {
+                        return UpdateCheckResult.Error("Лимит GitHub API — попробуйте через пару минут")
+                    }
+                    resp.code == 404 -> {
+                        return UpdateCheckResult.UpToDate(
+                            currentVersionName(),
+                            "",
+                            "Релизы ещё не опубликованы в $cleanRepo"
+                        )
+                    }
+                    !resp.isSuccessful -> {
+                        return UpdateCheckResult.Error("GitHub API вернул HTTP ${resp.code}")
+                    }
+                    else -> {
+                        val fresh = resp.body?.string().orEmpty().trim()
+                        val etag = resp.header("ETag")?.trim().orEmpty()
+                        if (etag.isNotEmpty() && fresh.startsWith("[")) {
+                            apiEtagCache[cleanRepo] = CachedApiResponse(etag = etag, body = fresh)
+                        }
+                        fresh
+                    }
+                }
+
                 if (!body.startsWith("[")) {
-                    return@withContext UpdateCheckResult.Error("Пустой ответ GitHub API")
+                    return UpdateCheckResult.Error("Пустой ответ GitHub API")
                 }
                 val arr = JSONArray(body)
                 if (arr.length() == 0) {
-                    return@withContext UpdateCheckResult.UpToDate(
+                    return UpdateCheckResult.UpToDate(
                         currentVersionName(),
                         "",
                         "В репозитории пока нет релизов"
@@ -370,16 +742,19 @@ object GitHubUpdater {
                     if (latestAnyTag.isBlank() && tag.isNotBlank()) latestAnyTag = tag
 
                     val assets = rel.optJSONArray("assets") ?: continue
-                    var chosenApk: JSONObject? = null
+                    val assetObjects = mutableListOf<JSONObject>()
+                    val assetNames = mutableListOf<String>()
+                    val assetPairs = mutableListOf<Pair<String, String>>()
                     for (j in 0 until assets.length()) {
                         val a = assets.optJSONObject(j) ?: continue
-                        val name = a.optString("name").lowercase()
-                        if (!name.endsWith(".apk")) continue
-                        if (chosenApk == null || name.contains("release") || name.contains("zmusic")) {
-                            chosenApk = a
-                        }
+                        assetObjects.add(a)
+                        val name = a.optString("name")
+                        assetNames.add(name)
+                        assetPairs.add(name to a.optString("browser_download_url"))
                     }
-                    if (chosenApk != null) {
+                    val chosenIndex = selectBestApkIndex(assetNames)
+                    if (chosenIndex >= 0) {
+                        val chosenApk = assetObjects[chosenIndex]
                         val dlUrl = chosenApk.optString("browser_download_url").trim()
                         if (isTrustedGitHubReleaseUrl(dlUrl)) {
                             val cleanVer = parseVersionTuple(tag).joinToString(".")
@@ -394,34 +769,9 @@ object GitHubUpdater {
                                 rawDigest.substringAfter(":").trim().takeIf { PURE_HEX64_REGEX.matches(it) }?.lowercase()
                             } else null
 
-                            var sha256AssetUrl: String? = null
-                            if (digestSha256 == null) {
-                                val exactName = "${apkFileName.lowercase()}.sha256"
-                                val exactSumName = "${apkFileName.lowercase()}.sha256sum"
-                                var fallbackAssetUrl: String? = null
-                                for (j in 0 until assets.length()) {
-                                    val a = assets.optJSONObject(j) ?: continue
-                                    val aName = a.optString("name").trim().lowercase()
-                                    val aUrl = a.optString("browser_download_url").trim()
-                                    if (!isTrustedGitHubReleaseUrl(aUrl)) continue
-                                    if (aName == exactName || aName == exactSumName) {
-                                        sha256AssetUrl = aUrl
-                                        break
-                                    }
-                                    if (fallbackAssetUrl == null && (
-                                            aName.endsWith(".sha256") ||
-                                                aName.endsWith(".sha256sum") ||
-                                                aName == "checksums.txt" ||
-                                                aName == "sha256sums.txt"
-                                            )
-                                    ) {
-                                        fallbackAssetUrl = aUrl
-                                    }
-                                }
-                                if (sha256AssetUrl == null) {
-                                    sha256AssetUrl = fallbackAssetUrl
-                                }
-                            }
+                            val sha256AssetUrl = if (digestSha256 == null) {
+                                findChecksumAssetUrl(apkFileName, assetPairs)
+                            } else null
 
                             val expectedSha256 = digestSha256 ?: extractSha256FromText(releaseNotes, apkFileName)
 
@@ -444,7 +794,7 @@ object GitHubUpdater {
                 }
 
                 if (bestApkRelease == null) {
-                    return@withContext UpdateCheckResult.UpToDate(
+                    return UpdateCheckResult.UpToDate(
                         currentVersion = currentVersionName(),
                         latestTag = latestAnyTag,
                         note = if (latestAnyTag.isNotBlank()) {
@@ -472,25 +822,92 @@ object GitHubUpdater {
         }
     }
 
-    suspend fun downloadApk(
+    suspend fun checkLatestRelease(repo: String = DEFAULT_REPO): UpdateCheckResult = withContext(Dispatchers.IO) {
+        val cleanRepo = repo.trim().trim('/')
+        if (!cleanRepo.contains('/')) {
+            return@withContext UpdateCheckResult.Error("Некорректный GitHub-репозиторий: $cleanRepo")
+        }
+        val reposToCheck = if (cleanRepo.equals(DEFAULT_REPO, ignoreCase = true)) {
+            listOf(cleanRepo) + FALLBACK_REPOS
+        } else {
+            listOf(cleanRepo)
+        }
+
+        var bestUpToDate: UpdateCheckResult.UpToDate? = null
+        var firstError: UpdateCheckResult.Error? = null
+
+        for (candidateRepo in reposToCheck) {
+            val res = checkRepoViaWebFeed(candidateRepo) ?: checkRepoViaRestApi(candidateRepo)
+            when (res) {
+                is UpdateCheckResult.UpdateAvailable -> return@withContext res
+                is UpdateCheckResult.UpToDate -> {
+                    if (bestUpToDate == null || (bestUpToDate.latestTag.isBlank() && res.latestTag.isNotBlank())) {
+                        bestUpToDate = res
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    if (firstError == null) firstError = res
+                }
+            }
+        }
+
+        bestUpToDate ?: firstError ?: UpdateCheckResult.Error("Не удалось проверить обновления на GitHub")
+    }
+
+    fun canInstallPackages(context: Context): Boolean {
+        return try {
+            context.packageManager.canRequestPackageInstalls()
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun openUnknownSourcesSettings(context: Context): Boolean {
+        return try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun cleanReleaseNotesForDisplay(rawNotes: String): String {
+        if (rawNotes.isBlank()) return ""
+        val shaSumLine = Regex("""(?i)^\s*[0-9a-f]{64}\s+\*?\S+\s*$""")
+        val shaLabeledLine = Regex("""(?i)^\s*(?:apk\s+)?sha-?256\s*[:=\s]+\s*[0-9a-f]{64}\b.*$""")
+        val shaBareLine = Regex("""(?i)^\s*[0-9a-f]{64}\s*$""")
+        return rawNotes
+            .lines()
+            .filterNot { line ->
+                shaSumLine.matches(line) || shaLabeledLine.matches(line) || shaBareLine.matches(line)
+            }
+            .joinToString("\n")
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
+    }
+
+    suspend fun downloadAndVerifyApk(
         context: Context,
         release: GitHubReleaseInfo,
-        onProgress: (Float, String) -> Unit
-    ): File? = withContext(Dispatchers.IO) {
+        onProgress: (progress: Float, stage: String, downloadedBytes: Long, totalBytes: Long, bytesPerSec: Long) -> Unit
+    ): ApkDownloadResult = withContext(Dispatchers.IO) {
         if (!isTrustedGitHubReleaseUrl(release.apkDownloadUrl)) {
-            onProgress(0f, "Отклонена недоверенная ссылка загрузки")
-            return@withContext null
+            return@withContext ApkDownloadResult.Failed("Отклонена недоверенная ссылка загрузки")
         }
-        try {
-            val outDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            // Чистим старые скачанные APK
-            outDir.listFiles()?.forEach { old ->
-                if (old.name.endsWith(".apk")) old.delete()
-            }
-            val safeName = release.apkFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val tmpFile = File(outDir, "$safeName.part")
-            val finalFile = File(outDir, safeName)
+        val outDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        // Чистим старые скачанные APK и незавершённые загрузки
+        outDir.listFiles()?.forEach { old ->
+            if (old.name.endsWith(".apk") || old.name.endsWith(".part")) old.delete()
+        }
+        val safeName = release.apkFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val tmpFile = File(outDir, "$safeName.part")
+        val finalFile = File(outDir, safeName)
 
+        try {
             val resolvedExpectedSha256 = release.expectedSha256
                 ?: release.sha256AssetUrl?.let { fetchChecksumFromAsset(it, release.apkFileName) }
 
@@ -501,15 +918,17 @@ object GitHubUpdater {
                 .build()
 
             updaterHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                if (!isTrustedGitHubReleaseUrl(resp.request.url.toString())) {
-                    onProgress(0f, "Отклонён небезопасный редирект при загрузке APK")
-                    return@withContext null
+                if (!resp.isSuccessful) {
+                    return@withContext ApkDownloadResult.Failed("Не удалось скачать APK (HTTP ${resp.code})")
                 }
-                val body = resp.body ?: return@withContext null
+                if (!isTrustedGitHubReleaseUrl(resp.request.url.toString())) {
+                    return@withContext ApkDownloadResult.Failed("Отклонён небезопасный редирект при загрузке APK")
+                }
+                val body = resp.body ?: return@withContext ApkDownloadResult.Failed("Пустой ответ при загрузке APK")
                 val total = body.contentLength().takeIf { it > 0L } ?: release.apkSizeBytes
                 var downloaded = 0L
                 val buf = ByteArray(32 * 1024)
+                val startNs = System.nanoTime()
                 var lastUiUpdate = 0L
 
                 body.byteStream().use { inp ->
@@ -520,47 +939,82 @@ object GitHubUpdater {
                             fos.write(buf, 0, n)
                             downloaded += n
                             val now = System.currentTimeMillis()
-                            if (now - lastUiUpdate >= 120L) {
+                            if (now - lastUiUpdate >= 90L) {
                                 lastUiUpdate = now
-                                val pct = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0.5f
-                                val dlMb = downloaded / (1024f * 1024f)
-                                val totMb = if (total > 0L) total / (1024f * 1024f) else 0f
-                                val label = if (totMb > 0f) {
-                                    String.format(java.util.Locale.US, "Скачивание: %.1f / %.1f МБ", dlMb, totMb)
+                                val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                val bps = (downloaded / elapsedSec).toLong()
+                                val pct = if (total > 0L) {
+                                    (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 0.95f)
                                 } else {
-                                    String.format(java.util.Locale.US, "Скачивание: %.1f МБ", dlMb)
+                                    0.45f
                                 }
-                                onProgress(pct, label)
+                                onProgress(pct, "Скачивание обновления", downloaded, total, bps)
                             }
                         }
                     }
                 }
                 if (downloaded < MIN_APK_BYTES) {
                     tmpFile.delete()
-                    return@withContext null
+                    return@withContext ApkDownloadResult.Failed("Файл APK скачался не полностью")
                 }
 
+                onProgress(0.97f, "Проверяем SHA-256 и подпись...", downloaded, total, 0L)
                 when (val verification = verifyDownloadedApk(context, tmpFile, resolvedExpectedSha256)) {
                     is ApkVerificationResult.Invalid -> {
                         tmpFile.delete()
-                        onProgress(0f, "Ошибка проверки APK: ${verification.reason}")
-                        return@withContext null
+                        val isSigMismatch = verification.reason.contains("Подпись APK не совпадает")
+                        val userReason = if (isSigMismatch) {
+                            "Подпись APK не совпадает с установленной сборкой (debug и release несовместимы). Сделайте бэкап, один раз удалите старую версию и поставьте новую."
+                        } else {
+                            verification.reason
+                        }
+                        return@withContext ApkDownloadResult.Failed(userReason, isSignatureMismatch = isSigMismatch)
                     }
-                    is ApkVerificationResult.Valid -> Unit
+                    is ApkVerificationResult.Valid -> {
+                        if (finalFile.exists()) finalFile.delete()
+                        if (!tmpFile.renameTo(finalFile)) {
+                            tmpFile.copyTo(finalFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        onProgress(1f, "Готово к установке ✓", downloaded, total, 0L)
+                        return@withContext ApkDownloadResult.Ready(finalFile, verification.sha256Hex)
+                    }
                 }
-
-                if (finalFile.exists()) finalFile.delete()
-                if (!tmpFile.renameTo(finalFile)) {
-                    tmpFile.copyTo(finalFile, overwrite = true)
-                    tmpFile.delete()
-                }
-                onProgress(1f, "APK проверен и загружен, запускаем установку...")
-                finalFile
             }
         } catch (e: CancellationException) {
+            tmpFile.delete()
             throw e
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            tmpFile.delete()
+            ApkDownloadResult.Failed("Ошибка загрузки: ${e.message?.take(70) ?: e.javaClass.simpleName}")
+        }
+    }
+
+    suspend fun downloadApk(
+        context: Context,
+        release: GitHubReleaseInfo,
+        onProgress: (Float, String) -> Unit
+    ): File? {
+        val result = downloadAndVerifyApk(context, release) { pct, stage, downloaded, total, _ ->
+            val label = if (stage == "Скачивание обновления") {
+                val dlMb = downloaded / (1024f * 1024f)
+                val totMb = if (total > 0L) total / (1024f * 1024f) else 0f
+                if (totMb > 0f) {
+                    String.format(java.util.Locale.US, "Скачивание: %.1f / %.1f МБ", dlMb, totMb)
+                } else {
+                    String.format(java.util.Locale.US, "Скачивание: %.1f МБ", dlMb)
+                }
+            } else {
+                stage
+            }
+            onProgress(pct, label)
+        }
+        return when (result) {
+            is ApkDownloadResult.Ready -> result.apkFile
+            is ApkDownloadResult.Failed -> {
+                onProgress(0f, "Ошибка проверки APK: ${result.reason}")
+                null
+            }
         }
     }
 
